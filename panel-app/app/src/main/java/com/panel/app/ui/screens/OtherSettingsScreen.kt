@@ -2,6 +2,15 @@ package com.panel.app.ui.screens
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -9,15 +18,28 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.panel.app.BuildConfig
+import com.panel.app.ui.components.StatusBadge
+import com.panel.app.ui.components.StatusTone
 import com.panel.app.ui.viewmodel.MainViewModel
+import com.panel.app.ui.viewmodel.RunningAnimSpeed
+import com.panel.app.ui.viewmodel.RunningAnimStyle
+import com.panel.app.ui.viewmodel.RunningCardAnimConfig
 import com.panel.app.util.AppUpdateInfo
 import com.panel.app.util.AppUpdateManager
 import kotlinx.coroutines.launch
@@ -48,6 +70,7 @@ fun OtherSettingsScreen(
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showRunningAnimDialog by remember { mutableStateOf(false) }
 
     // 缓存明细（分类识别，支持单独清理）
     var cacheEntries by remember { mutableStateOf<List<AppCacheEntry>>(emptyList()) }
@@ -135,6 +158,40 @@ fun OtherSettingsScreen(
                         subtitle = "更新 APK 下载源",
                         type = com.panel.app.util.MirrorManager.Type.UPDATE,
                         divider = {}
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+
+                    // 运行卡片动画开关与样式自定义
+                    val animConfig = uiState.runningCardAnim
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showRunningAnimDialog = true }
+                            .padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("运行卡片动画", fontSize = 12.sp)
+                            Text(
+                                if (animConfig.enabled) "运行中任务显示呼吸微光与流光" else "已关闭，仅保留静态高亮",
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = animConfig.enabled,
+                            onCheckedChange = { viewModel.updateRunningCardAnim(animConfig.copy(enabled = it)) },
+                            modifier = Modifier.padding(start = 8.dp)
+                        )
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+
+                    SettingsRow(
+                        title = "动画样式与自定义",
+                        subtitle = "${animConfig.style.label} · ${animConfig.speed.label} · ${(animConfig.intensity * 100).toInt()}%",
+                        value = "自定义 >",
+                        onClick = { showRunningAnimDialog = true }
                     )
                 }
             }
@@ -295,6 +352,230 @@ fun OtherSettingsScreen(
             refreshCacheEntries()
         })
     }
+
+    // 运行卡片动画自定义弹窗（含实时预览）
+    if (showRunningAnimDialog) {
+        RunningAnimCustomizeDialog(
+            initial = uiState.runningCardAnim,
+            onDismiss = { showRunningAnimDialog = false },
+            onSave = { updated ->
+                viewModel.updateRunningCardAnim(updated)
+                showRunningAnimDialog = false
+                Toast.makeText(context, "运行卡片动画设置已保存", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+}
+
+/** 运行卡片动画自定义弹窗：实时微缩预览 + 样式 / 节奏 / 光效强度 */
+@Composable
+private fun RunningAnimCustomizeDialog(
+    initial: RunningCardAnimConfig,
+    onDismiss: () -> Unit,
+    onSave: (RunningCardAnimConfig) -> Unit
+) {
+    var draft by remember(initial) { mutableStateOf(initial) }
+    val showBorderAnim = draft.enabled &&
+        (draft.style == RunningAnimStyle.BORDER_AND_SHIMMER || draft.style == RunningAnimStyle.BORDER_ONLY)
+    val showShimmerAnim = draft.enabled &&
+        (draft.style == RunningAnimStyle.BORDER_AND_SHIMMER || draft.style == RunningAnimStyle.SHIMMER_ONLY)
+    val transition = if (showBorderAnim || showShimmerAnim) {
+        rememberInfiniteTransition(label = "preview_running")
+    } else null
+    val maxIntensity = draft.intensity.coerceIn(0.35f, 1.0f)
+    val borderAlpha by transition?.animateFloat(
+        initialValue = (maxIntensity * 0.28f).coerceAtLeast(0.12f),
+        targetValue = maxIntensity,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = draft.speed.borderDurationMs, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "preview_border"
+    ) ?: remember { mutableFloatStateOf(0f) }
+    val shimmerProgress by transition?.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = draft.speed.shimmerDurationMs, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "preview_shimmer"
+    ) ?: remember { mutableFloatStateOf(0f) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("运行卡片动画设置", fontSize = 15.sp) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // 实时效果预览卡片
+                Text("效果预览", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                ElevatedCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (showBorderAnim) Modifier.border(
+                                1.dp,
+                                MaterialTheme.colorScheme.primary.copy(alpha = borderAlpha),
+                                RoundedCornerShape(10.dp)
+                            ) else Modifier
+                        ),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .height(34.dp)
+                                    .padding(0.dp)
+                            ) {
+                                Surface(
+                                    modifier = Modifier.fillMaxSize(),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    shape = RoundedCornerShape(2.dp)
+                                ) {}
+                            }
+                            Spacer(Modifier.width(7.dp))
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        "示例定时任务",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    StatusBadge("运行中", StatusTone.PRIMARY, pulsing = true)
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(10.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("0 8 * * *", fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(10.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("task demo.js", fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                        if (showShimmerAnim) {
+                            val primaryColor = MaterialTheme.colorScheme.primary
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(1.5.dp)
+                                    .align(Alignment.BottomCenter)
+                            ) {
+                                drawRect(color = primaryColor.copy(alpha = (maxIntensity * 0.16f).coerceIn(0.06f, 0.2f)))
+                                val beamWidth = size.width * 0.35f
+                                val startX = (shimmerProgress * size.width) - beamWidth * 0.5f
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            primaryColor.copy(alpha = (maxIntensity * 1.05f).coerceAtMost(1f)),
+                                            Color.Transparent
+                                        ),
+                                        startX = startX,
+                                        endX = startX + beamWidth
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 开关
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("启用动画", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Switch(
+                        checked = draft.enabled,
+                        onCheckedChange = { draft = draft.copy(enabled = it) }
+                    )
+                }
+
+                // 样式选择
+                Text("动画样式", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    RunningAnimStyle.entries.forEach { style ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = draft.enabled) { draft = draft.copy(style = style) }
+                                .padding(vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            RadioButton(
+                                selected = draft.style == style,
+                                onClick = null,
+                                enabled = draft.enabled
+                            )
+                            Text(
+                                style.label,
+                                fontSize = 12.sp,
+                                color = if (draft.enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                // 动画节奏
+                Text("动画节奏", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    RunningAnimSpeed.entries.forEach { speed ->
+                        FilterChip(
+                            selected = draft.speed == speed,
+                            onClick = { draft = draft.copy(speed = speed) },
+                            enabled = draft.enabled,
+                            label = { Text(speed.label, fontSize = 11.sp) }
+                        )
+                    }
+                }
+
+                // 光效强度
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("光效强度", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("${(draft.intensity * 100).toInt()}%", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                }
+                Slider(
+                    value = draft.intensity,
+                    onValueChange = { draft = draft.copy(intensity = it) },
+                    valueRange = 0.35f..1.0f,
+                    enabled = draft.enabled
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(draft) }) { Text("保存", fontSize = 12.sp) }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = { draft = RunningCardAnimConfig() }) { Text("恢复默认", fontSize = 12.sp) }
+                TextButton(onClick = onDismiss) { Text("取消", fontSize = 12.sp) }
+            }
+        }
+    )
 }
 
 /** 设置分组行：标题 + 副标题居左，当前值/动作居右 */

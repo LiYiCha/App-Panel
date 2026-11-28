@@ -17,6 +17,7 @@ import com.panel.app.data.model.RunningTaskInfo
 import com.panel.app.data.remote.OtpRequiredException
 import com.panel.app.data.remote.TwoFactorRequiredException
 import com.panel.app.data.repository.PanelRepository
+import com.panel.app.data.security.CredentialCipher
 import com.panel.app.ui.screens.BottomNavScreen
 import com.panel.app.ui.screens.SegRuleStore
 import com.panel.app.script.LocalScriptBackupItem
@@ -29,10 +30,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -52,6 +56,25 @@ import javax.inject.Inject
  */
 enum class RefreshScope { TASKS, SUBS, ENVS, DEPS, SCRIPTS, CONFIG, METRICS }
 
+enum class RunningAnimStyle(val label: String) {
+    BORDER_AND_SHIMMER("边框呼吸 + 底部流光"),
+    SHIMMER_ONLY("仅底部流光条"),
+    BORDER_ONLY("仅呼吸微光边框")
+}
+
+enum class RunningAnimSpeed(val label: String, val borderDurationMs: Int, val shimmerDurationMs: Int) {
+    SLOW("舒缓", 1800, 2200),
+    NORMAL("适中", 1200, 1500),
+    FAST("明快", 800, 1000)
+}
+
+data class RunningCardAnimConfig(
+    val enabled: Boolean = true,
+    val style: RunningAnimStyle = RunningAnimStyle.BORDER_AND_SHIMMER,
+    val speed: RunningAnimSpeed = RunningAnimSpeed.NORMAL,
+    val intensity: Float = 0.78f
+)
+
 data class MainUiState(
     val isDarkTheme: Boolean = false,
     val selectedPanelIndex: Int = 0,
@@ -70,6 +93,7 @@ data class MainUiState(
     val isLoading: Boolean = false,
     val isAuthenticating: Boolean = false,
     val isDevMode: Boolean = false,
+    val runningCardAnim: RunningCardAnimConfig = RunningCardAnimConfig(),
     val isTaskBatchMode: Boolean = false,
     val isEnvBatchMode: Boolean = false,
     val isDepBatchMode: Boolean = false,
@@ -264,6 +288,9 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    /** 串行化快照写入，避免刷新与防抖两条路径同时写同一个临时文件 */
+    private val cacheWriteMutex = Mutex()
+
     private fun saveDiskCache(
         panelId: String,
         tasks: List<UnifiedTask>,
@@ -276,22 +303,30 @@ class MainViewModel @Inject constructor(
         configContent: String,
         activeTaskInstances: List<TaskInstanceRecord> = _uiState.value.activeTaskInstances
     ) {
+        val data = CachedPanelData(
+            tasks = tasks,
+            envs = envs,
+            subscriptions = subs,
+            deps = deps,
+            scriptTree = scriptTree,
+            configFiles = configFiles,
+            selectedConfigFile = selectedConfigFile,
+            configContent = configContent,
+            activeTaskInstances = activeTaskInstances
+        )
+        // 序列化与落盘全部在 IO 线程，调用方（含 Result.fold 非挂起回调）只做一次轻量派发
+        viewModelScope.launch(Dispatchers.IO) {
+            cacheWriteMutex.withLock { writeCacheFile(panelId, data) }
+        }
+    }
+
+    /** 纯 IO：序列化并原子替换缓存文件 */
+    private fun writeCacheFile(panelId: String, data: CachedPanelData) {
         try {
             val cacheFolder = java.io.File(context.filesDir, "cache")
             if (!cacheFolder.exists()) cacheFolder.mkdirs()
             val file = java.io.File(cacheFolder, "panel_cache_${panelId}.json")
             val tempFile = java.io.File(cacheFolder, "panel_cache_${panelId}.tmp")
-            val data = CachedPanelData(
-                tasks = tasks,
-                envs = envs,
-                subscriptions = subs,
-                deps = deps,
-                scriptTree = scriptTree,
-                configFiles = configFiles,
-                selectedConfigFile = selectedConfigFile,
-                configContent = configContent,
-                activeTaskInstances = activeTaskInstances
-            )
             tempFile.writeText(gson.toJson(data))
             if (tempFile.exists()) {
                 if (file.exists()) file.delete()
@@ -306,15 +341,16 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    /** 保存当前所有内存状态到当前面板的磁盘快照 */
+    private var persistJob: Job? = null
+
+    /** 保存当前所有内存状态到当前面板的磁盘快照（250ms 防抖，合并连续操作） */
     fun persistCurrentStateToDiskCache() {
         val active = getActivePanel()
         val s = _uiState.value
-        saveDiskCache(
-            panelId = active.id,
+        val data = CachedPanelData(
             tasks = s.tasks,
             envs = s.envs,
-            subs = s.subscriptions,
+            subscriptions = s.subscriptions,
             deps = s.deps,
             scriptTree = s.scriptTree,
             configFiles = s.configFiles,
@@ -322,20 +358,53 @@ class MainViewModel @Inject constructor(
             configContent = s.configContent,
             activeTaskInstances = s.activeTaskInstances
         )
+        persistJob?.cancel()
+        persistJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(250)
+            cacheWriteMutex.withLock { writeCacheFile(active.id, data) }
+        }
     }
+
+    /** 面板快照写入 prefs 前先加密敏感字段，与 Room 使用同一套密文格式 */
+    private fun panelsSnapshotJson(panels: List<PanelInstance>): String =
+        gson.toJson(panels.map {
+            it.copy(
+                password = CredentialCipher.encrypt(it.password),
+                token = CredentialCipher.encrypt(it.token)
+            )
+        })
 
     private fun buildInitialUiState(): MainUiState {
         val isDark = prefs.getBoolean("is_dark_theme", false)
         val isDev = prefs.getBoolean("is_dev_mode", false)
         val savedActiveId = prefs.getString("active_panel_id", null)
+        val animEnabled = prefs.getBoolean("running_anim_enabled", true)
+        val animStyle = runCatching {
+            RunningAnimStyle.valueOf(prefs.getString("running_anim_style", RunningAnimStyle.BORDER_AND_SHIMMER.name)!!)
+        }.getOrDefault(RunningAnimStyle.BORDER_AND_SHIMMER)
+        val animSpeed = runCatching {
+            RunningAnimSpeed.valueOf(prefs.getString("running_anim_speed", RunningAnimSpeed.NORMAL.name)!!)
+        }.getOrDefault(RunningAnimSpeed.NORMAL)
+        val animIntensity = prefs.getFloat("running_anim_intensity", 0.78f).coerceIn(0.35f, 1.0f)
+        val runningCardAnim = RunningCardAnimConfig(
+            enabled = animEnabled,
+            style = animStyle,
+            speed = animSpeed,
+            intensity = animIntensity
+        )
 
-        // 1. 从 SharedPreferences 快速读取缓存的面板列表
+        // 1. 从 SharedPreferences 快速读取缓存的面板列表（敏感字段为密文，读后立即解密）
         val cachedPanelsJson = prefs.getString("cached_panels_list", null)
         val cachedPanels: List<PanelInstance> = if (!cachedPanelsJson.isNullOrBlank()) {
             runCatching {
                 val listType = object : TypeToken<List<PanelInstance>>() {}.type
                 gson.fromJson<List<PanelInstance>>(cachedPanelsJson, listType)
-            }.getOrNull().orEmpty()
+            }.getOrNull().orEmpty().map {
+                it.copy(
+                    password = CredentialCipher.decrypt(it.password),
+                    token = CredentialCipher.decrypt(it.token)
+                )
+            }
         } else emptyList()
 
         val activeIndex = if (cachedPanels.isNotEmpty() && savedActiveId != null) {
@@ -343,14 +412,21 @@ class MainViewModel @Inject constructor(
         } else 0
         val activePanelId = if (cachedPanels.isNotEmpty()) cachedPanels[activeIndex].id else savedActiveId
 
-        // 2. 从本地磁盘同步加载当前面板的离线快照，冷启动第一帧即刻呈现已有数据
+        // 2. 从本地磁盘同步加载当前面板的离线快照，冷启动第一帧即刻呈现已有数据。
+        //    超过 512KB 的缓存不在这里同步解析（脚本树很大时会拖慢首帧），交给 initData 的 IO 兜底。
         val diskData = if (!activePanelId.isNullOrBlank()) {
-            readDiskCacheDirect(activePanelId)
+            runCatching {
+                val cacheFile = java.io.File(context.filesDir, "cache/panel_cache_$activePanelId.json")
+                if (cacheFile.exists() && cacheFile.length() <= 512 * 1024) {
+                    readDiskCacheDirect(activePanelId)
+                } else null
+            }.getOrNull()
         } else null
 
         return MainUiState(
             isDarkTheme = isDark,
             isDevMode = isDev,
+            runningCardAnim = runningCardAnim,
             isDatabaseReady = cachedPanels.isNotEmpty(),
             panels = cachedPanels,
             selectedPanelIndex = activeIndex,
@@ -390,6 +466,8 @@ class MainViewModel @Inject constructor(
     }
 
     private fun initData() {
+        // 历史明文凭据一次性加密迁移（幂等，prefs 标记保证只跑一次）
+        viewModelScope.launch(Dispatchers.IO) { repository.migrateCredentialsOnce() }
         viewModelScope.launch {
             repository.panelsFlow.collect { panelList ->
                 // 彻底清理无账号密码且无 token 的虚假/历史残留面板
@@ -413,7 +491,7 @@ class MainViewModel @Inject constructor(
                     val isPanelChanged = previousActiveId != null && previousActiveId != activePanel.id
 
                     // 写入 SharedPreferences 面板列表快照
-                    prefs.edit { putString("cached_panels_list", gson.toJson(validPanels)) }
+                    prefs.edit { putString("cached_panels_list", panelsSnapshotJson(validPanels)) }
 
                     val currentTasks = _uiState.value.tasks
                     val needLoadDiskCache = isPanelChanged || currentTasks.isEmpty()
@@ -832,7 +910,7 @@ class MainViewModel @Inject constructor(
                 val updatedPanels = _uiState.value.panels.map {
                     if (it.id == activePanel.id) it.copy(cpuUsage = cpu, ramUsage = ram) else it
                 }
-                prefs.edit { putString("cached_panels_list", gson.toJson(updatedPanels)) }
+                prefs.edit { putString("cached_panels_list", panelsSnapshotJson(updatedPanels)) }
 
                 val hasSuccess = listOfNotNull<Result<Any?>>(
                     tasksRes, envsRes, scriptTreeRes, subsRes, depsRes, configFilesRes
@@ -1177,7 +1255,7 @@ class MainViewModel @Inject constructor(
                 setActivePanelId(savedInstance.id)
                 repository.savePanel(savedInstance)
                 val currentPanels = repository.panelsFlow.first()
-                prefs.edit { putString("cached_panels_list", gson.toJson(currentPanels)) }
+                prefs.edit { putString("cached_panels_list", panelsSnapshotJson(currentPanels)) }
                 val targetIndex = currentPanels.indexOfFirst { it.id == savedInstance.id }.let { if (it >= 0) it else 0 }
                 _uiState.value = _uiState.value.copy(
                     panels = currentPanels,
@@ -1234,7 +1312,7 @@ class MainViewModel @Inject constructor(
                 setActivePanelId(saved.id)
                 repository.savePanel(saved)
                 val currentPanels = repository.panelsFlow.first()
-                prefs.edit { putString("cached_panels_list", gson.toJson(currentPanels)) }
+                prefs.edit { putString("cached_panels_list", panelsSnapshotJson(currentPanels)) }
                 val targetIndex = currentPanels.indexOfFirst { it.id == saved.id }.let { if (it >= 0) it else 0 }
                 _uiState.value = _uiState.value.copy(
                     panels = currentPanels,
@@ -1259,26 +1337,48 @@ class MainViewModel @Inject constructor(
     // ==================== 1. 任务管理 ====================
     fun runTask(taskId: String) {
         viewModelScope.launch {
-            val list = _uiState.value.tasks.map { if (it.id == taskId) it.copy(isRunning = true, statusText = "运行中") else it }
-            _uiState.value = _uiState.value.copy(tasks = list, toastMessage = "任务开始执行...")
-            val res = repository.getAdapter(getActivePanel()).runTask(listOf(taskId))
+            val panel = getActivePanel()
+            val before = _uiState.value.tasks.firstOrNull { it.id == taskId } ?: return@launch
+
+            _uiState.value = _uiState.value.copy(
+                tasks = _uiState.value.tasks.map {
+                    if (it.id == taskId) it.copy(isRunning = true, statusText = "运行中") else it
+                },
+                toastMessage = "任务开始执行..."
+            )
+
+            val res = repository.getAdapter(panel).runTask(listOf(taskId))
             if (!res.isSuccess) {
-                _uiState.value = _uiState.value.copy(toastMessage = "启动失败: ${res.exceptionOrNull()?.message}")
+                if (getActivePanel().id == panel.id) {
+                    _uiState.value = _uiState.value.copy(
+                        tasks = _uiState.value.tasks.map {
+                            if (it.id == taskId) it.copy(isRunning = before.isRunning, statusText = before.statusText) else it
+                        },
+                        toastMessage = "启动失败: ${res.exceptionOrNull()?.message ?: "未知错误"}"
+                    )
+                }
                 return@launch
             }
-            // 轻量轮询：首等待 3s 让服务端真正拉起进程，之后每 3s 校验一次，最多 10 次（约 33s）。
-            // 每轮只同步目标任务的状态字段，不整列表替换，避免列表抖动与选中态丢失。
-            // 无需 isActive 守卫：delay / suspend 调用在协程取消时会抛 CancellationException 自动退出。
-            delay(3000)
-            repeat(10) {
+
+            // 60s 覆盖多数短任务；超时后交给手动刷新，不再无限轮询
+            var consecutiveFailures = 0
+            repeat(20) {
                 delay(3000)
-                val freshTasks = repository.getAdapter(getActivePanel()).getTasks().getOrNull()
-                    ?: return@repeat
-                val freshTarget = freshTasks.firstOrNull { it.id == taskId } ?: return@launch
+                // 每轮校验面板未切换，避免把旧面板结果写进新面板
+                if (getActivePanel().id != panel.id) return@launch
+
+                val freshTasks = repository.getAdapter(panel).getTasks().getOrNull()
+                if (freshTasks == null) {
+                    if (++consecutiveFailures >= 3) return@launch
+                    return@repeat
+                }
+                consecutiveFailures = 0
+
+                val target = freshTasks.firstOrNull { it.id == taskId } ?: return@launch
                 _uiState.value = _uiState.value.copy(
-                    tasks = _uiState.value.tasks.map { if (it.id == taskId) freshTarget else it }
+                    tasks = _uiState.value.tasks.map { if (it.id == taskId) target else it }
                 )
-                if (!freshTarget.isRunning) return@launch
+                if (!target.isRunning) return@launch
             }
         }
     }
@@ -1303,10 +1403,31 @@ class MainViewModel @Inject constructor(
 
     fun toggleTask(taskId: String, enable: Boolean) {
         viewModelScope.launch {
-            val list = _uiState.value.tasks.map { if (it.id == taskId) it.copy(isDisabled = !enable) else it }
-            _uiState.value = _uiState.value.copy(tasks = list)
-            persistCurrentStateToDiskCache()
-            repository.getAdapter(getActivePanel()).toggleTask(taskId, enable)
+            val panel = getActivePanel()
+            val previous = _uiState.value.tasks.firstOrNull { it.id == taskId } ?: return@launch
+
+            // 立即反馈，保证开关不卡顿
+            _uiState.value = _uiState.value.copy(
+                tasks = _uiState.value.tasks.map {
+                    if (it.id == taskId) it.copy(isDisabled = !enable) else it
+                }
+            )
+
+            val res = repository.getAdapter(panel).toggleTask(taskId, enable)
+            // 请求期间切换了面板：结果属于旧面板，直接丢弃
+            if (getActivePanel().id != panel.id) return@launch
+
+            if (res.isSuccess) {
+                persistCurrentStateToDiskCache()
+            } else {
+                // 只回滚 isDisabled，保留期间可能变化的 isRunning 等字段
+                _uiState.value = _uiState.value.copy(
+                    tasks = _uiState.value.tasks.map {
+                        if (it.id == taskId) it.copy(isDisabled = previous.isDisabled) else it
+                    },
+                    toastMessage = "切换任务状态失败: ${res.exceptionOrNull()?.message ?: "未知错误"}"
+                )
+            }
         }
     }
 
@@ -1706,10 +1827,30 @@ class MainViewModel @Inject constructor(
     // ==================== 4. 环境变量 ====================
     fun toggleEnv(envId: String, enable: Boolean) {
         viewModelScope.launch {
-            val list = _uiState.value.envs.map { if (it.id == envId) it.copy(enabled = enable) else it }
-            _uiState.value = _uiState.value.copy(envs = list)
-            persistCurrentStateToDiskCache()
-            repository.getAdapter(getActivePanel()).toggleEnv(envId, enable)
+            val panel = getActivePanel()
+            val previous = _uiState.value.envs.firstOrNull { it.id == envId } ?: return@launch
+
+            // 立即反馈，保证开关不卡顿
+            _uiState.value = _uiState.value.copy(
+                envs = _uiState.value.envs.map {
+                    if (it.id == envId) it.copy(enabled = enable) else it
+                }
+            )
+
+            val res = repository.getAdapter(panel).toggleEnv(envId, enable)
+            if (getActivePanel().id != panel.id) return@launch
+
+            if (res.isSuccess) {
+                persistCurrentStateToDiskCache()
+            } else {
+                // 只回滚 enabled，保留 isPinned/selected 等字段
+                _uiState.value = _uiState.value.copy(
+                    envs = _uiState.value.envs.map {
+                        if (it.id == envId) it.copy(enabled = previous.enabled) else it
+                    },
+                    toastMessage = "切换变量状态失败: ${res.exceptionOrNull()?.message ?: "未知错误"}"
+                )
+            }
         }
     }
 
@@ -1775,10 +1916,32 @@ class MainViewModel @Inject constructor(
 
     fun deleteEnv(envId: String) {
         viewModelScope.launch {
-            repository.getAdapter(getActivePanel()).deleteEnv(listOf(envId))
-            val list = _uiState.value.envs.filterNot { it.id == envId }
-            _uiState.value = _uiState.value.copy(envs = list, toastMessage = "环境变量已删除")
-            persistCurrentStateToDiskCache()
+            val panel = getActivePanel()
+            val before = _uiState.value.envs
+            val index = before.indexOfFirst { it.id == envId }
+            if (index < 0) return@launch
+
+            _uiState.value = _uiState.value.copy(
+                envs = before.filterNot { it.id == envId },
+                toastMessage = "正在删除..."
+            )
+
+            val res = repository.getAdapter(panel).deleteEnv(listOf(envId))
+            if (getActivePanel().id != panel.id) return@launch
+
+            if (res.isSuccess) {
+                persistCurrentStateToDiskCache()
+                _uiState.value = _uiState.value.copy(toastMessage = "环境变量已删除")
+            } else {
+                // 按原索引插回，避免整表还原覆盖期间产生的新数据
+                val current = _uiState.value.envs
+                val restored = if (current.any { it.id == envId }) current else
+                    current.toMutableList().apply { add(index.coerceIn(0, size), before[index]) }
+                _uiState.value = _uiState.value.copy(
+                    envs = restored,
+                    toastMessage = "删除失败: ${res.exceptionOrNull()?.message ?: "未知错误"}"
+                )
+            }
         }
     }
 
@@ -1817,11 +1980,32 @@ class MainViewModel @Inject constructor(
 
     fun batchToggleEnvs(envIds: List<String>, enable: Boolean) {
         viewModelScope.launch {
-            val list = _uiState.value.envs.map { if (envIds.contains(it.id)) it.copy(enabled = enable) else it }
-            _uiState.value = _uiState.value.copy(envs = list, toastMessage = "已批量${if (enable) "启用" else "禁用"} ${envIds.size} 个变量")
-            val adapter = repository.getAdapter(getActivePanel())
-            if (enable) adapter.batchEnableEnvs(envIds) else adapter.batchDisableEnvs(envIds)
-            refreshPanelRemoteData(getActivePanel(), scopes = setOf(RefreshScope.ENVS))
+            val panel = getActivePanel()
+            val previous = _uiState.value.envs.filter { it.id in envIds }.associate { it.id to it.enabled }
+
+            _uiState.value = _uiState.value.copy(
+                envs = _uiState.value.envs.map { if (it.id in envIds) it.copy(enabled = enable) else it },
+                toastMessage = "正在批量${if (enable) "启用" else "禁用"} ${envIds.size} 个变量..."
+            )
+
+            val adapter = repository.getAdapter(panel)
+            val res = if (enable) adapter.batchEnableEnvs(envIds) else adapter.batchDisableEnvs(envIds)
+            if (getActivePanel().id != panel.id) return@launch
+
+            if (res.isSuccess) {
+                _uiState.value = _uiState.value.copy(
+                    toastMessage = "已批量${if (enable) "启用" else "禁用"} ${envIds.size} 个变量"
+                )
+                persistCurrentStateToDiskCache()
+                refreshPanelRemoteData(panel, scopes = setOf(RefreshScope.ENVS))
+            } else {
+                _uiState.value = _uiState.value.copy(
+                    envs = _uiState.value.envs.map {
+                        if (it.id in envIds) it.copy(enabled = previous[it.id] ?: it.enabled) else it
+                    },
+                    toastMessage = "批量操作失败: ${res.exceptionOrNull()?.message ?: "未知错误"}"
+                )
+            }
         }
     }
 
@@ -1850,9 +2034,37 @@ class MainViewModel @Inject constructor(
 
     fun batchDeleteEnvs(envIds: List<String>) {
         viewModelScope.launch {
-            repository.getAdapter(getActivePanel()).deleteEnv(envIds)
-            val list = _uiState.value.envs.filterNot { envIds.contains(it.id) }
-            _uiState.value = _uiState.value.copy(envs = list, toastMessage = "已删除 ${envIds.size} 个变量")
+            val panel = getActivePanel()
+            val before = _uiState.value.envs
+            val removed = before.filter { it.id in envIds }
+            if (removed.isEmpty()) return@launch
+
+            _uiState.value = _uiState.value.copy(
+                envs = before.filterNot { it.id in envIds },
+                toastMessage = "正在删除 ${removed.size} 个变量..."
+            )
+
+            val res = repository.getAdapter(panel).deleteEnv(envIds)
+            if (getActivePanel().id != panel.id) return@launch
+
+            if (res.isSuccess) {
+                persistCurrentStateToDiskCache()
+                _uiState.value = _uiState.value.copy(toastMessage = "已删除 ${removed.size} 个变量")
+            } else {
+                // 按原始顺序把缺少的项插回，避免覆盖期间的新数据
+                val current = _uiState.value.envs
+                val currentIds = current.map { it.id }.toSet()
+                val restored = current.toMutableList()
+                removed.forEach { item ->
+                    if (item.id !in currentIds) {
+                        restored.add(before.indexOf(item).coerceIn(0, restored.size), item)
+                    }
+                }
+                _uiState.value = _uiState.value.copy(
+                    envs = restored,
+                    toastMessage = "删除失败: ${res.exceptionOrNull()?.message ?: "未知错误"}"
+                )
+            }
         }
     }
 
@@ -1874,10 +2086,37 @@ class MainViewModel @Inject constructor(
 
     fun batchDeleteDeps(depIds: List<String>) {
         viewModelScope.launch {
-            val res = repository.getAdapter(getActivePanel()).batchDeleteDeps(depIds)
-            val updated = _uiState.value.deps.filterNot { depIds.contains(it.id) }
-            _uiState.value = _uiState.value.copy(deps = updated)
-            refreshPanelRemoteData(getActivePanel(), scopes = setOf(RefreshScope.DEPS))
+            val panel = getActivePanel()
+            val before = _uiState.value.deps
+            val removed = before.filter { it.id in depIds }
+            if (removed.isEmpty()) return@launch
+
+            _uiState.value = _uiState.value.copy(
+                deps = before.filterNot { it.id in depIds },
+                toastMessage = "正在删除 ${removed.size} 个依赖..."
+            )
+
+            val res = repository.getAdapter(panel).batchDeleteDeps(depIds)
+            if (getActivePanel().id != panel.id) return@launch
+
+            if (res.isSuccess) {
+                _uiState.value = _uiState.value.copy(toastMessage = "已删除 ${removed.size} 个依赖")
+                refreshPanelRemoteData(panel, scopes = setOf(RefreshScope.DEPS))
+            } else {
+                // 按原始顺序把缺少的项插回，避免覆盖期间的新数据
+                val current = _uiState.value.deps
+                val currentIds = current.map { it.id }.toSet()
+                val restored = current.toMutableList()
+                removed.forEach { item ->
+                    if (item.id !in currentIds) {
+                        restored.add(before.indexOf(item).coerceIn(0, restored.size), item)
+                    }
+                }
+                _uiState.value = _uiState.value.copy(
+                    deps = restored,
+                    toastMessage = "删除失败: ${res.exceptionOrNull()?.message ?: "未知错误"}"
+                )
+            }
         }
     }
 
@@ -1895,10 +2134,32 @@ class MainViewModel @Inject constructor(
 
     fun deleteDep(depId: String, type: String, depName: String = "") {
         viewModelScope.launch {
-            val res = repository.getAdapter(getActivePanel()).deleteDep(depId, type)
-            val updated = _uiState.value.deps.filterNot { it.id == depId }
-            _uiState.value = _uiState.value.copy(deps = updated)
-            refreshPanelRemoteData(getActivePanel(), scopes = setOf(RefreshScope.DEPS))
+            val panel = getActivePanel()
+            val before = _uiState.value.deps
+            val target = before.firstOrNull { it.id == depId } ?: return@launch
+            val index = before.indexOf(target)
+            val displayName = depName.ifBlank { target.name }
+
+            _uiState.value = _uiState.value.copy(
+                deps = before.filterNot { it.id == depId },
+                toastMessage = "正在删除依赖 [$displayName]..."
+            )
+
+            val res = repository.getAdapter(panel).deleteDep(depId, type)
+            if (getActivePanel().id != panel.id) return@launch
+
+            if (res.isSuccess) {
+                _uiState.value = _uiState.value.copy(toastMessage = "依赖 [$displayName] 已删除")
+                refreshPanelRemoteData(panel, scopes = setOf(RefreshScope.DEPS))
+            } else {
+                val current = _uiState.value.deps
+                val restored = if (current.any { it.id == depId }) current else
+                    current.toMutableList().apply { add(index.coerceIn(0, size), before[index]) }
+                _uiState.value = _uiState.value.copy(
+                    deps = restored,
+                    toastMessage = "删除依赖失败: ${res.exceptionOrNull()?.message ?: "未知错误"}"
+                )
+            }
         }
     }
 
@@ -1915,6 +2176,17 @@ class MainViewModel @Inject constructor(
         prefs.edit { putBoolean("is_dev_mode", enabled) }
         com.panel.app.data.logger.AppLogger.isDevModeEnabled = enabled
         _uiState.value = _uiState.value.copy(isDevMode = enabled, toastMessage = if (enabled) "开发者模式已开启" else "开发者模式已关闭")
+    }
+
+    fun updateRunningCardAnim(config: RunningCardAnimConfig) {
+        val clamped = config.copy(intensity = config.intensity.coerceIn(0.35f, 1.0f))
+        prefs.edit {
+            putBoolean("running_anim_enabled", clamped.enabled)
+            putString("running_anim_style", clamped.style.name)
+            putString("running_anim_speed", clamped.speed.name)
+            putFloat("running_anim_intensity", clamped.intensity)
+        }
+        _uiState.value = _uiState.value.copy(runningCardAnim = clamped)
     }
 
     fun loadLoginLogs(onLoaded: (List<Map<String, Any>>) -> Unit) {
@@ -2576,7 +2848,7 @@ class MainViewModel @Inject constructor(
                 prefs.edit { remove("cached_panels_list") }
                 onAllDeleted()
             } else {
-                prefs.edit { putString("cached_panels_list", gson.toJson(remaining)) }
+                prefs.edit { putString("cached_panels_list", panelsSnapshotJson(remaining)) }
                 refreshPanelRemoteData(remaining[0])
             }
         }

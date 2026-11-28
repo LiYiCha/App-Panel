@@ -71,7 +71,8 @@ class RunLogStore(private val dir: File) {
         }
 
         // 尾部扫描结束状态关键字（结束行：== 运行成功 == / == 已停止 == / == 运行失败…）
-        val lines = runCatching { file.readLines() }.getOrDefault(emptyList())
+        // 只读文件末尾 32KB：日志单份上限 10MB，全量读取会让列表页产生几百 MB IO
+        val lines = readTailLines(file)
         val status = lines.asReversed().firstNotNullOfOrNull { raw ->
             when {
                 raw.contains("== 运行成功 ==") -> RunStatus.SUCCESS
@@ -89,6 +90,28 @@ class RunLogStore(private val dir: File) {
             status = status,
             sizeBytes = file.length()
         )
+    }
+
+    /**
+     * 读取文件末尾最多 [maxBytes] 字节并按行拆分。
+     * 结束状态总是写在日志尾部，无需把整份日志读进内存。
+     */
+    private fun readTailLines(file: File, maxBytes: Int = 32 * 1024): List<String> {
+        if (file.length() <= maxBytes) {
+            return runCatching { file.readLines() }.getOrDefault(emptyList())
+        }
+        return runCatching {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(raf.length() - maxBytes)
+                val buf = ByteArray(maxBytes)
+                raf.readFully(buf)
+                // 起点可能落在某行中间，丢弃被截断的首行
+                String(buf, Charsets.UTF_8)
+                    .substringAfter('\n', "")
+                    .lines()
+                    .filter { it.isNotBlank() }
+            }
+        }.getOrDefault(emptyList())
     }
 
     private fun parseStartedAt(runId: String, file: File): Long {

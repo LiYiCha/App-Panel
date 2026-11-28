@@ -13,17 +13,21 @@ import com.panel.app.ui.screens.LocalScriptEditorScreen
 import com.panel.app.ui.screens.ScriptCenterScreen
 import com.panel.app.util.LocalScriptKit
 import com.panel.corescript.engine.ScriptLang
+import com.panel.corescript.runner.ScriptRunnerService
 import com.panel.corescript.store.LocalScriptStore
 import javax.inject.Inject
 
 /** full 变体的完整实现：装配引擎、注册本地脚本路由（脚本中心单页 + 编辑器 + 控制台） */
 class DefaultLocalScriptFeature @Inject constructor() : LocalScriptFeature {
 
+    private var appContext: android.content.Context? = null
+
     override val enabled: Boolean = true
 
     override val localModeRoute: String? = ROUTE_SCRIPTS
 
     override fun init(app: Application) {
+        appContext = app
         LocalScriptKit.init(app)
     }
 
@@ -87,6 +91,18 @@ class DefaultLocalScriptFeature @Inject constructor() : LocalScriptFeature {
 
         /** 供外部跳转用的便捷路由（默认脚本 Tab） */
         const val ROUTE_SCRIPTS = "local_center"
+    }
+
+    // ---------- 定时任务（本地调度触发） ----------
+
+    override fun scriptExists(name: String): Boolean =
+        LocalScriptKit.store.list().any { it.name == name }
+
+    override fun runScriptInBackground(name: String): Result<String> = runCatching {
+        val context = appContext ?: error("本地脚本引擎尚未初始化")
+        val script = LocalScriptKit.store.list().firstOrNull { it.name == name }
+            ?: error("脚本不存在: $name")
+        ScriptRunnerService.start(context, script.lang, script.file)
     }
 
     // ---------- 备份与恢复（设置页「备份与恢复」联动） ----------

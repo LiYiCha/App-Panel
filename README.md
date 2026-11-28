@@ -105,8 +105,6 @@ App-Panel/
 │   │   │       └── viewmodel/   # 核心状态调度 ViewModel
 │   │   └── build.gradle.kts
 │   └── gradle/libs.versions.toml # 依赖版本与构建参数统一管理
-├── release/                     # 签名发布 APK 归档目录
-├── release.ps1                  # 本地一键打包签名与发布脚本
 └── README.md
 ```
 

@@ -52,6 +52,27 @@ object UniversalEnvParser {
     }
 
     /**
+     * 导出为官方格式 JSON 数组：name / value / remarks / enabled。
+     * 由 Gson 负责转义，值内含换行、反斜杠、引号时仍能生成合法 JSON。
+     */
+    fun exportJson(envs: List<UnifiedEnv>): String {
+        val arr = JsonArray()
+        envs.forEach { e ->
+            arr.add(JsonObject().apply {
+                addProperty("name", e.name)
+                addProperty("value", e.value)
+                addProperty("remarks", e.remarks ?: "")
+                addProperty("enabled", e.enabled)
+            })
+        }
+        return GsonBuilder()
+            .setPrettyPrinting()
+            .disableHtmlEscaping()
+            .create()
+            .toJson(arr)
+    }
+
+    /**
      * 智能多格式环境变量解析函数 (支持 JSON 导入 / 裸 Cookie / export / 多行跨引号 / @ 账号拆解)
      */
     fun parseText(inputText: String, splitAtAccount: Boolean): List<UnifiedEnv> {

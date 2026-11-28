@@ -5,9 +5,12 @@ import com.panel.app.data.adapter.IPanelAdapter
 import com.panel.app.data.adapter.PanelAdapterFactory
 import com.panel.app.data.local.db.AppDatabase
 import com.panel.app.data.model.PanelInstance
+import com.panel.app.data.security.CredentialCipher
 import com.panel.app.util.PanelUrl
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -19,10 +22,38 @@ class PanelRepository @Inject constructor(
     private val db = AppDatabase.getDatabase(context)
     private val dao = db.panelDao()
 
-    val panelsFlow: Flow<List<PanelInstance>> = dao.getAllPanels()
+    /** 对外统一发射解密后的面板；数据库里 password/token 始终是密文 */
+    val panelsFlow: Flow<List<PanelInstance>> = dao.getAllPanels().map { list ->
+        list.map(::decryptRow)
+    }
 
     suspend fun savePanel(panel: PanelInstance) {
-        dao.insertPanel(panel)
+        dao.insertPanel(encryptRow(panel))
+    }
+
+    private fun decryptRow(panel: PanelInstance) = panel.copy(
+        password = CredentialCipher.decrypt(panel.password),
+        token = CredentialCipher.decrypt(panel.token)
+    )
+
+    private fun encryptRow(panel: PanelInstance) = panel.copy(
+        password = CredentialCipher.encrypt(panel.password),
+        token = CredentialCipher.encrypt(panel.token)
+    )
+
+    /**
+     * 一次性把历史明文凭据加密回写。
+     * 用 prefs 标记保证只执行一次；加密函数本身幂等，重复执行也不会重复加密。
+     */
+    suspend fun migrateCredentialsOnce() {
+        val flagPrefs = context.getSharedPreferences("panel_repo", Context.MODE_PRIVATE)
+        if (flagPrefs.getBoolean("cred_v1", false)) return
+        runCatching {
+            dao.getAllPanels().first()
+                .filter { !CredentialCipher.isEncrypted(it.password) || !CredentialCipher.isEncrypted(it.token) }
+                .forEach { dao.insertPanel(encryptRow(it)) }
+        }
+        flagPrefs.edit().putBoolean("cred_v1", true).apply()
     }
 
     suspend fun deletePanel(id: String) {

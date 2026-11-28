@@ -793,13 +793,7 @@ class BaihuPanelAdapter(
         val all = getEnvs(null).getOrNull() ?: return Result.failure(Exception("导出失败：无法获取变量列表"))
         val subset = all.filter { it.id in envIds }
         if (subset.isEmpty()) return Result.failure(Exception("未选中任何变量"))
-        val json = subset.joinToString(",\n") { e ->
-            """  {"name": "${e.name.replace("\"", "\\\"")}",
-               "value": "${e.value.replace("\"", "\\\"")}",
-               "remarks": "${(e.remarks ?: "").replace("\"", "\\\"")}",
-               "enabled": ${e.enabled}}"""
-        }
-        return Result.success("[$json\n]")
+        return Result.success(com.panel.app.data.parser.UniversalEnvParser.exportJson(subset))
     }
 
     /** 批量导入：白虎的 /env/bulk_save 按 name 做 upsert，一次请求 */

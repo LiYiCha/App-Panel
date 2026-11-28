@@ -14,7 +14,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
 /**
- * 本地运行中心：本地脚本域单页整合（Tab：脚本 | 依赖 | 运行记录）。
+ * 本地运行中心：本地脚本域单页整合（Tab：脚本 | 依赖 | 运行记录 | 定时）。
  * 编辑器与运行控制台仍为独立路由，从中心页跳入。
  * embedded=true 时不带页面壳（无 Scaffold/TopAppBar），由主流程提供顶栏与 Dock；
  * standalone（登录页/设置页入口、local_center 路由）保持完整壳。
@@ -32,8 +32,8 @@ fun ScriptCenterScreen(
     val scope = rememberCoroutineScope()
     if (!embedded) BackHandler { onBack() }
 
-    val pagerState = rememberPagerState(initialPage = initialTab.coerceIn(0, 2)) { 3 }
-    val tabs = listOf("脚本", "依赖", "运行记录")
+    val pagerState = rememberPagerState(initialPage = initialTab.coerceIn(0, 3)) { 4 }
+    val tabs = listOf("脚本", "依赖", "运行记录", "定时")
 
     val centerTabs: @Composable (Modifier) -> Unit = { modifier ->
         Column(
@@ -64,9 +64,10 @@ fun ScriptCenterScreen(
                         onOpenConsole = onOpenConsole
                     )
                     1 -> DepsTabContent()
-                    else -> RunHistoryTab(
+                    2 -> RunHistoryTab(
                         onOpenRun = onOpenConsole
                     )
+                    else -> LocalSchedulesTab()
                 }
             }
         }

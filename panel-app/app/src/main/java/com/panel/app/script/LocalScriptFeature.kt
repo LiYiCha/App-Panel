@@ -49,4 +49,14 @@ interface LocalScriptFeature {
      * 返回逐项报告；standard 返回 null。
      */
     fun restoreFromBackup(items: List<LocalScriptBackupItem>): RestoreReport?
+
+    /** 指定名称的脚本是否存在（定时任务的失效检查用）；standard 恒为 false */
+    fun scriptExists(name: String): Boolean = false
+
+    /**
+     * 在后台运行指定脚本（定时任务触发用），返回 runId。
+     * standard 变体返回失败；调用方应容忍失败并保持后续调度。
+     */
+    fun runScriptInBackground(name: String): Result<String> =
+        Result.failure(IllegalStateException("本地脚本能力不可用"))
 }

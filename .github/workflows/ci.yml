@@ -37,3 +37,7 @@ jobs:
       - name: Run Build Check
         working-directory: panel-app
         run: ./gradlew assembleDebug --no-daemon
+
+      - name: Run Android Lint
+        working-directory: panel-app
+        run: ./gradlew :app:lintFullDebug --no-daemon

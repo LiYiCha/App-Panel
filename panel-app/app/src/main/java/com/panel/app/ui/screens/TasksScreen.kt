@@ -2,6 +2,7 @@ package com.panel.app.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -21,11 +22,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Notes
 import androidx.compose.ui.unit.dp
@@ -60,6 +65,8 @@ import com.panel.app.ui.components.StatusTone
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import com.panel.app.ui.viewmodel.MainViewModel
+import com.panel.app.ui.viewmodel.RunningAnimStyle
+import com.panel.app.ui.viewmodel.RunningCardAnimConfig
 
 /** 任务卡右滑开合状态（右滑露出 启动/停止 + 启用/禁用 两枚动作） */
 private enum class TaskSwipeValue { Closed, Open }
@@ -100,8 +107,8 @@ fun TasksScreen(
         buildScriptSizeMap(uiState.scriptTree)
     }
 
-    val filteredTasks = remember(searchQuery, selectedFilter, sortType, baseTasks) {
-        val bySearch = if (searchQuery.isEmpty()) {
+    val searchFilteredTasks = remember(searchQuery, baseTasks) {
+        if (searchQuery.isEmpty()) {
             baseTasks
         } else {
             baseTasks.filter { task ->
@@ -110,12 +117,15 @@ fun TasksScreen(
                         task.schedule.contains(searchQuery, ignoreCase = true)
             }
         }
+    }
+
+    val filteredTasks = remember(searchFilteredTasks, selectedFilter, sortType) {
         val byFilter = when (selectedFilter) {
-            "running" -> bySearch.filter { it.isRunning }
-            "pinned" -> bySearch.filter { it.isPinned }
-            "enabled" -> bySearch.filter { !it.isDisabled }
-            "disabled" -> bySearch.filter { it.isDisabled }
-            else -> bySearch
+            "running" -> searchFilteredTasks.filter { it.isRunning }
+            "pinned" -> searchFilteredTasks.filter { it.isPinned }
+            "enabled" -> searchFilteredTasks.filter { !it.isDisabled }
+            "disabled" -> searchFilteredTasks.filter { it.isDisabled }
+            else -> searchFilteredTasks
         }
         when (sortType) {
             TaskSortType.DEFAULT -> byFilter.sortedWith(
@@ -171,11 +181,8 @@ fun TasksScreen(
         )
 
         // 3. 任务状态筛选药丸（排序/批量/新建已收进顶栏，本行只留筛选）
-        val targetList = if (searchQuery.isEmpty()) baseTasks else baseTasks.filter { task ->
-            task.name.contains(searchQuery, ignoreCase = true) ||
-                    task.command.contains(searchQuery, ignoreCase = true) ||
-                    task.schedule.contains(searchQuery, ignoreCase = true)
-        }
+        // 统计复用已记忆的搜索结果，避免每次重组再过滤一遍 baseTasks
+        val targetList = searchFilteredTasks
         val totalCount = targetList.size
         val pinnedCount = targetList.count { it.isPinned }
         val runningCount = targetList.count { it.isRunning }
@@ -456,10 +463,11 @@ fun TasksScreen(
                                     findScriptSizeForCommand(task.command, scriptSizeMap)
                                 }
                                 TaskCard(
-                                    modifier = Modifier.animateItemPlacement(),
+                                    modifier = Modifier.animateItem(),
                                     task = task,
                                     scriptSize = scriptSize,
                                     isBatchMode = uiState.isTaskBatchMode,
+                                    runningAnimConfig = uiState.runningCardAnim,
                                     onSelect = { viewModel.toggleTaskSelection(task.id) },
                                     onClick = { onOpenTaskDetail(task.id) },
                                     onToggle = { enabled -> viewModel.toggleTask(task.id, enabled) },
@@ -497,10 +505,11 @@ fun TasksScreen(
                                     findScriptSizeForCommand(task.command, scriptSizeMap)
                                 }
                                 TaskCard(
-                                    modifier = Modifier.animateItemPlacement(),
+                                    modifier = Modifier.animateItem(),
                                     task = task,
                                     scriptSize = scriptSize,
                                     isBatchMode = uiState.isTaskBatchMode,
+                                    runningAnimConfig = uiState.runningCardAnim,
                                     onSelect = { viewModel.toggleTaskSelection(task.id) },
                                     onClick = { onOpenTaskDetail(task.id) },
                                     onToggle = { enabled -> viewModel.toggleTask(task.id, enabled) },
@@ -523,10 +532,11 @@ fun TasksScreen(
                                     findScriptSizeForCommand(task.command, scriptSizeMap)
                                 }
                                 TaskCard(
-                                    modifier = Modifier.animateItemPlacement(),
+                                    modifier = Modifier.animateItem(),
                                     task = task,
                                     scriptSize = scriptSize,
                                     isBatchMode = uiState.isTaskBatchMode,
+                                    runningAnimConfig = uiState.runningCardAnim,
                                     onSelect = { viewModel.toggleTaskSelection(task.id) },
                                     onClick = { onOpenTaskDetail(task.id) },
                                     onToggle = { enabled -> viewModel.toggleTask(task.id, enabled) },
@@ -607,6 +617,7 @@ fun TaskCard(
     task: UnifiedTask,
     scriptSize: String? = null,
     isBatchMode: Boolean = false,
+    runningAnimConfig: RunningCardAnimConfig = RunningCardAnimConfig(),
     onSelect: () -> Unit = {},
     onClick: () -> Unit,
     onToggle: (Boolean) -> Unit,
@@ -627,6 +638,35 @@ fun TaskCard(
     // 禁用不是删除：整卡半透明置灰（名称/徽标/内容一起退后），红色只留给真正失败
     val mutedAlpha = if (state == TaskVisualState.Disabled) 0.75f else 1f
     val cardAlpha = if (state == TaskVisualState.Disabled) 0.55f else 1f
+
+    // 方案 A：仅运行中且开启开关时启用呼吸边框 / 流光条，静止卡片与关闭态零额外开销
+    val showBorderAnim = state == TaskVisualState.Running && runningAnimConfig.enabled &&
+        (runningAnimConfig.style == RunningAnimStyle.BORDER_AND_SHIMMER || runningAnimConfig.style == RunningAnimStyle.BORDER_ONLY)
+    val showShimmerAnim = state == TaskVisualState.Running && runningAnimConfig.enabled &&
+        (runningAnimConfig.style == RunningAnimStyle.BORDER_AND_SHIMMER || runningAnimConfig.style == RunningAnimStyle.SHIMMER_ONLY)
+    val runningTransition = if (showBorderAnim || showShimmerAnim) {
+        rememberInfiniteTransition(label = "task_running")
+    } else null
+    val maxIntensity = runningAnimConfig.intensity.coerceIn(0.35f, 1.0f)
+    val minBorderAlpha = (maxIntensity * 0.28f).coerceAtLeast(0.12f)
+    val runningBorderAlpha by runningTransition?.animateFloat(
+        initialValue = minBorderAlpha,
+        targetValue = maxIntensity,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = runningAnimConfig.speed.borderDurationMs, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "running_border_alpha"
+    ) ?: remember { mutableFloatStateOf(0f) }
+    val runningShimmerProgress by runningTransition?.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = runningAnimConfig.speed.shimmerDurationMs, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "running_shimmer"
+    ) ?: remember { mutableFloatStateOf(0f) }
 
     // 上次执行时间：统一走 TimeFormat.short（今天 HH:mm / 更早 MM-dd HH:mm / 无 "-"）
     val timeText = remember(task.lastExecutionTime) {
@@ -726,6 +766,15 @@ fun TaskCard(
                         .anchoredDraggable(swipeState, Orientation.Horizontal)
                     else Modifier
                 )
+                .then(
+                    if (showBorderAnim) {
+                        Modifier.border(
+                            width = 1.dp,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = runningBorderAlpha),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                    } else Modifier
+                )
                 .debouncedClickable(debounceMs = 400L) {
                     when {
                         !isBatchMode && (swipeState.currentValue != TaskSwipeValue.Closed || swipeState.targetValue != TaskSwipeValue.Closed) ->
@@ -737,6 +786,7 @@ fun TaskCard(
             shape = RoundedCornerShape(10.dp),
             colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface)
         ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
         // 置灰只作用于内容层，不作用于卡片容器：容器半透明会让右滑动作层从底下透出来
         Row(
             modifier = Modifier
@@ -899,6 +949,31 @@ fun TaskCard(
                     // 行内只保留右滑快捷动作，保持列表高密度
                 }
             }
+            if (showShimmerAnim) {
+                val primaryColor = MaterialTheme.colorScheme.primary
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.5.dp)
+                        .align(Alignment.BottomCenter)
+                ) {
+                    drawRect(color = primaryColor.copy(alpha = (maxIntensity * 0.16f).coerceIn(0.06f, 0.2f)))
+                    val beamWidth = size.width * 0.35f
+                    val startX = (runningShimmerProgress * size.width) - beamWidth * 0.5f
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                primaryColor.copy(alpha = (maxIntensity * 1.05f).coerceAtMost(1f)),
+                                Color.Transparent
+                            ),
+                            startX = startX,
+                            endX = startX + beamWidth
+                        )
+                    )
+                }
+            }
+        }
         }
     }
 }

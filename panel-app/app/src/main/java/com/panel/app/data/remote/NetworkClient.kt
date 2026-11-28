@@ -53,6 +53,19 @@ object NetworkClient {
             clean.contains("/monitor")
     }
 
+    // 开发者日志脱敏：仅作用于日志副本，不影响真实请求/响应
+    private val sensitiveQuery =
+        Regex("(?i)(pt_key|pt_pin|token|access_token|api_key|client_secret|password)=([^&\\s]*)")
+    private val sensitiveJson =
+        Regex("(?i)(\"(?:password|token|pt_key|pt_pin|client_secret)\"\\s*:\\s*)\"[^\"]*\"")
+    private val sensitiveHeader =
+        Regex("(?i)(authorization|cookie|set-cookie)\\s*:\\s*[^\\r\\n]+")
+
+    private fun redact(text: String?): String? = text
+        ?.replace(sensitiveQuery) { "${it.groupValues[1]}=***" }
+        ?.replace(sensitiveJson) { "${it.groupValues[1]}\"***\"" }
+        ?.replace(sensitiveHeader) { "${it.groupValues[1]}: ***" }
+
     /**
      * 解决局域网自签名 SSL、明文 HTTP 以及自动维系 Session Cookie (DESIGN.md Section 2.3)
      */
@@ -131,11 +144,11 @@ object NetworkClient {
 
                             com.panel.app.data.logger.AppLogger.httpDetailed(
                                 method = req.method,
-                                url = req.url.toString(),
+                                url = redact(req.url.toString()) ?: req.url.toString(),
                                 code = resp.code,
                                 durationMs = duration,
-                                requestBody = reqBodyStr,
-                                responseBody = respSnippet,
+                                requestBody = redact(reqBodyStr),
+                                responseBody = redact(respSnippet),
                                 forceError = htmlBody
                             )
                         }
@@ -144,11 +157,11 @@ object NetworkClient {
                         val duration = System.currentTimeMillis() - start
                         com.panel.app.data.logger.AppLogger.httpDetailed(
                             method = req.method,
-                            url = req.url.toString(),
+                            url = redact(req.url.toString()) ?: req.url.toString(),
                             code = 0,
                             durationMs = duration,
-                            requestBody = reqBodyStr,
-                            error = t.message ?: t.javaClass.simpleName
+                            requestBody = redact(reqBodyStr),
+                            error = redact(t.message ?: t.javaClass.simpleName)
                         )
                         throw t
                     }

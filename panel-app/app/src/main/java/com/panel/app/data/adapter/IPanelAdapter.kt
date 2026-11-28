@@ -204,13 +204,7 @@ interface IPanelAdapter {
         val all = getEnvs(null).getOrNull() ?: return Result.failure(Exception("导出失败：无法获取变量列表"))
         val subset = all.filter { it.id in envIds }
         if (subset.isEmpty()) return Result.failure(Exception("未选中任何变量"))
-        val json = subset.joinToString(",\n") { e ->
-            """  {"name": "${e.name.replace("\"", "\\\"")}",
-               "value": "${e.value.replace("\"", "\\\"")}",
-               "remarks": "${(e.remarks ?: "").replace("\"", "\\\"")}",
-               "enabled": ${e.enabled}}"""
-        }
-        return Result.success("[$json\n]")
+        return Result.success(com.panel.app.data.parser.UniversalEnvParser.exportJson(subset))
     }
 
     // 5. 配置文件 (Configs: config.sh / config.json / extra.sh)
