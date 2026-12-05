@@ -182,7 +182,7 @@ fun GuideScreen(
             art = {
                 // 权限页自带 BackHandler，回传引导内返回语义避免吞掉系统返回键
                 ScreenPreview {
-                    AppPermissionsScreen(onBack = backWithinGuide)
+                    AppPermissionsScreen(onBack = backWithinGuide, preview = true)
                 }
             }
         )
@@ -192,6 +192,8 @@ fun GuideScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            // 避开状态栏与底部系统导航栏，避免顶部/底部按钮被遮挡
+            .windowInsetsPadding(WindowInsets.systemBars)
     ) {
         // 顶部栏：重看模式带返回箭头，右侧「跳过」随时结束
         Row(

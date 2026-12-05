@@ -31,6 +31,14 @@ interface IPanelAdapter {
     suspend fun pinTask(taskIds: List<String>, pin: Boolean): Result<Boolean>
     suspend fun getTaskInstances(taskId: String): Result<List<TaskInstanceRecord>>
     suspend fun getTaskLog(taskNameOrId: String): Result<String>
+
+    /**
+     * 导出专用：读取**完整**任务日志。
+     * [getTaskLog] 为了页面显示性能可能只读尾部（青龙默认末尾 256KB），
+     * 支持分页的面板必须覆写本方法，从文件头开始读全量。
+     */
+    suspend fun getFullTaskLog(taskNameOrId: String): Result<String> = getTaskLog(taskNameOrId)
+
     suspend fun deleteTaskInstance(instanceId: String): Result<Boolean> =
         Result.failure(Exception("当前面板不支持删除任务实例"))
     suspend fun batchDeleteTaskInstances(instanceIds: List<String>): Result<Boolean> =
@@ -278,4 +286,10 @@ interface IPanelAdapter {
     suspend fun getLoginLogs(): Result<List<Map<String, Any>>>
     suspend fun getLogsTree(): Result<com.google.gson.JsonElement>
     suspend fun getLogDetail(path: String, file: String): Result<String>
+
+    /**
+     * 导出专用：读取**完整**日志文件。
+     * [getLogDetail] 为了页面显示性能可能只读尾部，支持分页的面板必须覆写本方法。
+     */
+    suspend fun getFullLogDetail(path: String, file: String): Result<String> = getLogDetail(path, file)
 }

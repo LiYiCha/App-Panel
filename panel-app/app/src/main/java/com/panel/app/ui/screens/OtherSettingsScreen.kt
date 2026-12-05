@@ -126,6 +126,33 @@ fun OtherSettingsScreen(
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
 
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("信任自签名证书", fontSize = 12.sp)
+                            Text(
+                                if (uiState.allowInsecureTls) {
+                                    "已开启，适配局域网自签名 HTTPS"
+                                } else {
+                                    "已关闭，仅接受系统信任的证书"
+                                },
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = uiState.allowInsecureTls,
+                            onCheckedChange = { viewModel.setAllowInsecureTls(it) },
+                            modifier = Modifier.padding(start = 8.dp)
+                        )
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+
                     SettingsRow(
                         title = "清除缓存",
                         subtitle = "安装包 · 快照 · 临时文件",

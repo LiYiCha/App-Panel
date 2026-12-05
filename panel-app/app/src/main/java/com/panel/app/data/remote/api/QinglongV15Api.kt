@@ -4,6 +4,7 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.annotations.SerializedName
 import com.panel.app.data.remote.ApiEnvelope
+import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.*
 
@@ -430,6 +431,11 @@ data class QlSaveScriptReq(
     val path: String = ""
 )
 
+data class QlScriptDownloadReq(
+    val filename: String,
+    val path: String = ""
+)
+
 data class QlDeleteScriptReq(
     val filename: String,
     val path: String = ""
@@ -852,6 +858,17 @@ interface QinglongV15Api {
         @Query("file") file: String,
         @Query("path") path: String? = null
     ): Response<QlScriptContentResp>
+
+    /**
+     * 下载脚本原文（文件流）。
+     * 部分版本 /detail 对特殊文件名（如含大写字母）返回空内容，可用该接口兜底读取。
+     */
+    @Streaming
+    @POST("api/scripts/download")
+    suspend fun downloadScript(
+        @Header("Authorization") auth: String,
+        @Body req: QlScriptDownloadReq
+    ): Response<ResponseBody>
 
     @POST("api/scripts")
     suspend fun createScript(

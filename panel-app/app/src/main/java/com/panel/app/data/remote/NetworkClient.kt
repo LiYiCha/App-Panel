@@ -30,6 +30,21 @@ object NetworkClient {
         notFoundEndpoints.clear()
     }
 
+    /**
+     * 是否信任自签名/不受系统信任的证书。
+     * 默认开启以兼容局域网面板；关闭后使用 Android 系统默认的证书与主机名校验。
+     */
+    @Volatile
+    var allowInsecureTls: Boolean = true
+        private set
+
+    fun setAllowInsecureTls(value: Boolean) {
+        if (allowInsecureTls == value) return
+        allowInsecureTls = value
+        // 旧 Retrofit 持有旧 client，必须清空缓存让新连接生效
+        retrofitCache.clear()
+    }
+
     private fun isBlacklistable404Endpoint(path: String): Boolean {
         val clean = path.lowercase()
         // 动态资源文件（日志、脚本、配置文件等）可能随后被生成或写入，绝不可加入 404 永久黑名单
@@ -237,6 +252,23 @@ object NetworkClient {
         }
     }
 
+    /**
+     * 严格校验客户端：复用不安全客户端的 CookieJar、拦截器与超时配置，
+     * 但不替换 sslSocketFactory / hostnameVerifier，使用系统默认证书校验。
+     */
+    private val secureOkHttpClient: OkHttpClient by lazy {
+        val base = unsafeOkHttpClient
+        OkHttpClient.Builder()
+            .cookieJar(base.cookieJar)
+            .retryOnConnectionFailure(true)
+            .connectionPool(base.connectionPool)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .apply { base.interceptors.forEach { addInterceptor(it) } }
+            .build()
+    }
+
     val gson: com.google.gson.Gson = com.google.gson.GsonBuilder()
         .setLenient()
         .create()
@@ -261,7 +293,7 @@ object NetworkClient {
         return retrofitCache.getOrPut(cleanUrl) {
             Retrofit.Builder()
                 .baseUrl(cleanUrl)
-                .client(unsafeOkHttpClient)
+                .client(if (allowInsecureTls) unsafeOkHttpClient else secureOkHttpClient)
                 // 必须放在转换器之前：把所有网络/解析异常收敛成失败响应，避免异常冒到主线程闪退
                 .addCallAdapterFactory(SafeCallAdapterFactory())
                 .addConverterFactory(GsonConverterFactory.create(gson))

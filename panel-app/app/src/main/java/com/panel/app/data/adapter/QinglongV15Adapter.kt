@@ -39,6 +39,15 @@ class QinglongV15Adapter(
         /** 日志流最长持续 10 分钟，避免任务卡死时无限轮询服务端 */
         private const val MAX_LOG_STREAM_DURATION_MS = 10 * 60 * 1000L
 
+        /** 完整日志导出：单页读取字节数（青龙后端 limit 上限为 1MB） */
+        private const val FULL_LOG_PAGE_BYTES = 1024 * 1024
+
+        /** 完整日志导出：总读取上限，防止服务端异常分页导致无限循环 */
+        private const val FULL_LOG_MAX_BYTES = 64L * 1024 * 1024
+
+        /** 完整日志导出：最大请求页数，双保险 */
+        private const val FULL_LOG_MAX_PAGES = 128
+
         /** 登录被限流（410）后的退避时长：期间不再向服务端发登录请求，防止自动重登风暴刷新限流 */
         private const val AUTH_BACKOFF_MS = 5 * 60 * 1000L
 
@@ -693,6 +702,61 @@ class QinglongV15Adapter(
         return res
     }
 
+    /**
+     * 从 offset = 0 开始分页读取完整日志。
+     *
+     * 青龙 back/shared/logReader.ts 中 offset 是字节偏移，nextOffset 已按 UTF-8 边界回退，
+     * 按页顺序拼接不会撕裂多字节字符；老版本面板不返回 total/nextOffset 时视为一次响应即全文。
+     */
+    private suspend fun readFullLogByPages(
+        fetch: suspend (offset: Long, limit: Int) -> Result<QlLogChunkResp>
+    ): Result<String> {
+        val builder = StringBuilder()
+        var offset = 0L
+        var pages = 0
+        try {
+            while (pages < FULL_LOG_MAX_PAGES) {
+                val chunk = fetch(offset, FULL_LOG_PAGE_BYTES).getOrElse { return Result.failure(it) }
+                val data = chunk.data.orEmpty()
+                builder.append(data)
+                pages++
+
+                val total = chunk.total
+                val nextOffset = chunk.nextOffset
+                // 老版本面板没有分页元数据：本次响应即全文
+                if (total == null && nextOffset == null) break
+                if (data.isEmpty()) break
+                val next = nextOffset ?: (offset + data.toByteArray(Charsets.UTF_8).size)
+                if (next <= offset) break
+                if (total != null && next >= total) break
+                if (next >= FULL_LOG_MAX_BYTES) break
+                offset = next
+            }
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        return Result.success(builder.toString())
+    }
+
+    /**
+     * 导出用：从文件头分页读取完整任务日志。
+     * [getTaskLog] 使用 tail = true 只取末尾，导出必须绕过它，否则会丢开头内容。
+     */
+    override suspend fun getFullTaskLog(taskNameOrId: String): Result<String> {
+        ensureAuth()
+        val cronId = QinglongApiHelpers.toId(taskNameOrId)?.toString() ?: taskNameOrId.substringBefore('.')
+        val res = readFullLogByPages { offset, limit ->
+            runCatching {
+                api.getCronLog(getAuthHeader(), cronId, offset = offset, limit = limit, tail = false)
+                    .unwrap("获取任务日志失败")
+            }.getOrElse { Result.failure(it) }
+        }
+        val content = res.getOrNull()
+        if (res.isSuccess && !content.isNullOrBlank()) return Result.success(content)
+        // 老版本面板不支持分页参数时退回普通读取，至少保证导出可用
+        return getTaskLog(cronId)
+    }
+
     // 青龙 2.15 无单条删除运行实例的 API，通过存储清理整体清除
     override suspend fun deleteTaskInstance(instanceId: String): Result<Boolean> =
         Result.failure(Exception("青龙面板不支持删除单个任务实例，请使用\"清理存储数据\"功能"))
@@ -1110,10 +1174,19 @@ class QinglongV15Adapter(
 
     // ---------------------------------------------------------------- 5. 脚本
 
-    private fun mapScriptNode(item: QlScriptNodeItem): ScriptNode {
+    private fun mapScriptNode(item: QlScriptNodeItem, parentPath: String = ""): ScriptNode {
         val nodeName = item.title ?: item.name ?: item.key?.substringAfterLast('/')
             ?: item.value?.substringAfterLast('/') ?: "未命名"
-        val nodePath = item.key ?: item.value ?: item.title ?: nodeName
+        val rawPath = item.key ?: item.value ?: item.title ?: nodeName
+        // 部分青龙版本的子目录接口只回传文件名（key 不含父目录），直接使用会导致
+        // 打开子目录脚本时 path 为空、detail 接口返回空内容。这里补齐父目录前缀。
+        val nodePath = when {
+            parentPath.isBlank() -> rawPath
+            rawPath.startsWith("$parentPath/") -> rawPath
+            rawPath.startsWith("/") -> rawPath.trimStart('/')
+            // 子目录接口可能只回传 "sub/file.js" 这类相对路径，补齐请求的父目录
+            else -> "$parentPath/$rawPath"
+        }
         val isDirectory = item.type?.equals("directory", ignoreCase = true)
             ?: (!item.children.isNullOrEmpty() || item.isLeaf == false)
         return ScriptNode(
@@ -1122,7 +1195,7 @@ class QinglongV15Adapter(
             isDir = isDirectory,
             size = if (isDirectory) null else QinglongApiHelpers.formatBytes(item.size),
             mtime = item.mtime,
-            children = item.children?.map { mapScriptNode(it) }
+            children = item.children?.map { mapScriptNode(it, nodePath) }
         )
     }
 
@@ -1142,7 +1215,7 @@ class QinglongV15Adapter(
                             runCatching {
                                 api.getScripts(getAuthHeader(), path = node.path)
                                     .unwrap("获取脚本目录失败").getOrNull()?.data
-                                    ?.map { mapScriptNode(it) }
+                                    ?.map { mapScriptNode(it, node.path) }
                             }.getOrNull()?.let { node.copy(children = it) } ?: node
                         }
                     }.awaitAll()
@@ -1154,46 +1227,97 @@ class QinglongV15Adapter(
     override suspend fun listDirectory(path: String): Result<List<ScriptNode>> {
         ensureAuth()
         return api.getScripts(getAuthHeader(), path = path)
-            .unwrapTo("获取目录内容失败") { env -> env.data.orEmpty().map { mapScriptNode(it) } }
+            .unwrapTo("获取目录内容失败") { env ->
+                env.data.orEmpty().map { mapScriptNode(it, path) }
+            }
     }
 
     override suspend fun readScript(path: String): Result<String> {
         ensureAuth()
-        val normalized = path.replace('\\', '/')
+        val normalized = path.replace('\\', '/').trimStart('/')
         val fileName = normalized.substringAfterLast("/")
-        val dirPath = normalized.substringBeforeLast("/").takeIf { normalized.contains("/") }
+        val dirPath = normalized.substringBeforeLast("/").takeIf { normalized.contains("/") }.orEmpty()
+        val errors = mutableListOf<Throwable>()
 
-        // path 必须始终传空串而非 null：2.15.x 服务端 join(path, file) 对 undefined 会抛
-        // "The 'path' argument must be of type string. Received undefined"。
-        // 2.15.x 只有 GET /api/scripts/:file?path=；/api/scripts/detail 是 2.16+ 才有的接口，
-        // 在 2.15.x 上会落到 /:file 兜底路由读一个叫 "detail" 的文件而 500，所以旧接口优先。
-        // 例外：服务端 protectedPathCase 中间件对 /api/ 路径含大写字母直接 400
-        // "Invalid path format"（旧接口把文件名拼进 URL 路径，如 sendNotify.js 的大写 N），
-        // 这类文件名只能走 detail（官方前端同款做法：文件名放 query 参数）。
-        val legacyBlockedByCase = fileName.any { it.isUpperCase() }
-        if (!legacyBlockedByCase) {
-            val legacy = api.getScriptFileLegacy(getAuthHeader(), file = fileName, path = dirPath ?: "")
-            if (legacy.isSuccessful && legacy.body()?.code.let { it == null || it == 200 }) {
-                return legacy.unwrapTo("读取脚本内容失败") { it.data ?: "" }
+        suspend fun legacyContent(): String? {
+            val res = runCatching {
+                api.getScriptFileLegacy(getAuthHeader(), file = fileName, path = dirPath)
+            }.getOrElse { errors.add(it); return null }
+            if (!res.isSuccessful) {
+                res.unwrap("读取脚本内容失败").exceptionOrNull()?.let { errors.add(it) }
+                return null
             }
+            if (res.body()?.code.let { it != null && it != 200 }) return null
+            return res.unwrapTo("读取脚本内容失败") { it.data ?: "" }
+                .getOrNull()?.takeIf { it.isNotEmpty() }
         }
+
+        suspend fun detailContent(file: String, dir: String): String? {
+            val res = runCatching {
+                api.getScriptDetail(getAuthHeader(), file = file, path = dir)
+            }.getOrElse { errors.add(it); return null }
+            if (!res.isSuccessful) {
+                val err = res.unwrap("读取脚本内容失败").exceptionOrNull()
+                // 老版本面板没有该端点（SPA 兜底页/404/500）→ 永久降级，不再重复探测
+                if (isSpaFallbackError(err) || (err as? ApiError)?.code.let { it == 404 || it == 500 }) {
+                    scriptDetailUnsupported = true
+                }
+                err?.let { errors.add(it) }
+                return null
+            }
+            if (res.body()?.code.let { it != null && it != 200 }) return null
+            return res.unwrapTo("读取脚本内容失败") { it.data ?: "" }
+                .getOrNull()?.takeIf { it.isNotEmpty() }
+        }
+
+        // 旧接口在多数青龙版本可用（实测中文/小写文件名都走这里且能读到内容）。
+        // 不再按文件名大小写预判跳过：IQOO.js 这类大写文件曾因此只走 detail，
+        // 而 detail 在部分版本返回 200 + 空 data。个别面板的大小写中间件会 400，
+        // 失败后自然会落到 detail/下载兜底。
+        legacyContent()?.let { return Result.success(it) }
+
         if (!scriptDetailUnsupported) {
-            val detail = api.getScriptDetail(getAuthHeader(), file = fileName, path = dirPath ?: "")
-            if (detail.isSuccessful && detail.body()?.code.let { it == null || it == 200 }) {
-                return detail.unwrapTo("读取脚本内容失败") { it.data ?: "" }
-            }
-            val detailErr = detail.unwrap("读取脚本内容失败").exceptionOrNull()
-            // 老版本面板没有该端点（SPA 兜底页/404/500）→ 永久降级，不再重复探测
-            if (isSpaFallbackError(detailErr) || (detailErr as? ApiError)?.code.let { it == 404 || it == 500 }) {
-                scriptDetailUnsupported = true
-            }
-            if (legacyBlockedByCase) {
-                return Result.failure(detailErr ?: Exception("读取脚本内容失败"))
-            }
+            detailContent(fileName, dirPath)?.let { return Result.success(it) }
         }
-        // 整路径再试一次（兼容把完整相对路径当 file 的服务端变体）
-        return api.getScriptDetail(getAuthHeader(), file = normalized, path = "")
-            .unwrapTo("读取脚本内容失败") { it.data ?: "" }
+
+        // 兜底：部分服务端变体要求 file 传完整相对路径
+        if (normalized != fileName) {
+            detailContent(normalized, "")?.let { return Result.success(it) }
+        }
+
+        // 最后兜底：先确认文件是否存在，再走下载接口读取原文。
+        // 部分版本 /detail 对含大写字母的文件名会返回 200 + 空字符串。
+        val listed = runCatching {
+            api.getScripts(getAuthHeader(), path = dirPath)
+                .unwrap("确认脚本状态失败").getOrNull()?.data
+                ?.firstOrNull {
+                    (it.title ?: it.name) == fileName &&
+                        !it.type.equals("directory", ignoreCase = true)
+                }
+        }.getOrNull()
+
+        if (listed != null) {
+            val downloaded = runCatching {
+                api.downloadScript(getAuthHeader(), QlScriptDownloadReq(fileName, dirPath))
+                    .takeIf { it.isSuccessful }
+                    ?.body()?.use { body -> body.string() }
+                    ?.takeIf { it.isNotEmpty() }
+            }.getOrNull()
+            if (!downloaded.isNullOrEmpty()) return Result.success(downloaded)
+            // 列表里明确是 0 字节：确实是空文件，按空内容打开（由编辑页提示可编辑）
+            if (listed.size == 0L) return Result.success("")
+        }
+
+        // 401/登录过期优先透传，避免被“文件不存在”误导
+        errors.firstOrNull { isAuthError(it) }?.let { return Result.failure(it) }
+
+        return Result.failure(
+            errors.lastOrNull()?.takeIf { it !is ApiError }
+                ?: Exception(
+                    if (listed == null) "读取脚本内容失败：文件不存在或已被移动（$path）"
+                    else "读取脚本内容失败：文件存在但面板未返回内容（$path）"
+                )
+        )
     }
 
     override suspend fun saveScript(path: String, content: String): Result<Boolean> {
@@ -1801,8 +1925,8 @@ class QinglongV15Adapter(
         }
     }
 
-    override suspend fun getLogDetail(path: String, file: String): Result<String> {
-        ensureAuth()
+    /** 日志路径规范化：去掉青龙宿主机绝对前缀，拆成 (相对目录, 文件名) */
+    private fun normalizeLogPath(path: String, file: String): Pair<String, String> {
         val normalized = file.replace('\\', '/')
         val full = if (path.isNotBlank()) "${path.trimEnd('/')}/${normalized.trimStart('/')}" else normalized
         val cleaned = full
@@ -1813,6 +1937,12 @@ class QinglongV15Adapter(
             .trim('/')
         val finalFile = cleaned.substringAfterLast('/')
         val cleanedPath = if (cleaned.contains('/')) cleaned.substringBeforeLast('/') else ""
+        return cleanedPath to finalFile
+    }
+
+    override suspend fun getLogDetail(path: String, file: String): Result<String> {
+        ensureAuth()
+        val (cleanedPath, finalFile) = normalizeLogPath(path, file)
 
         // 1. 尝试标准 /api/logs/detail 接口（先带 tail = true）
         var result = runCatching {
@@ -1884,6 +2014,72 @@ class QinglongV15Adapter(
         }
 
         return result
+    }
+
+    /**
+     * 导出用：读取完整日志文件。
+     * 标准 /api/logs/detail 支持 offset/limit 分页，从 0 开始逐页读全；
+     * 老版本面板没有分页字段或接口下线时，再走旧端点/普通读取兜底。
+     */
+    override suspend fun getFullLogDetail(path: String, file: String): Result<String> {
+        ensureAuth()
+        val (cleanedPath, finalFile) = normalizeLogPath(path, file)
+
+        // 1. 标准接口分页读全（不传 tail，避免只拿末尾）
+        val paged = readFullLogByPages { offset, limit ->
+            runCatching {
+                api.getLogDetail(
+                    auth = getAuthHeader(),
+                    file = finalFile,
+                    path = cleanedPath.ifEmpty { null },
+                    offset = offset,
+                    limit = limit,
+                    tail = false
+                ).unwrap("读取日志失败")
+            }.getOrElse { Result.failure(it) }
+        }
+        val pagedContent = paged.getOrNull()
+        if (paged.isSuccess && !pagedContent.isNullOrBlank()) return Result.success(pagedContent)
+
+        // 2. 老版本端点 GET /api/logs/{file}：一次性返回全文
+        val legacy = runCatching {
+            api.getLogDetailLegacy(
+                auth = getAuthHeader(),
+                file = finalFile,
+                path = cleanedPath.ifEmpty { null }
+            ).unwrapTo("读取历史日志失败") { it.data.orEmpty() }
+        }.getOrElse { Result.failure(it) }
+        val legacyContent = legacy.getOrNull()
+        if (legacy.isSuccess && !legacyContent.isNullOrBlank()) return Result.success(legacyContent)
+
+        // 3. 部分版本要求把相对目录一起放进 file
+        if (cleanedPath.isNotEmpty()) {
+            val combo = runCatching {
+                api.getLogDetailLegacy(
+                    auth = getAuthHeader(),
+                    file = "$cleanedPath/$finalFile",
+                    path = null
+                ).unwrapTo("读取历史日志失败") { it.data.orEmpty() }
+            }.getOrElse { Result.failure(it) }
+            val comboContent = combo.getOrNull()
+            if (combo.isSuccess && !comboContent.isNullOrBlank()) return Result.success(comboContent)
+        }
+
+        // 4. 纯数字（任务/实例 ID）走完整任务日志
+        val numericId = QinglongApiHelpers.toId(finalFile) ?: QinglongApiHelpers.toId(file)
+        if (numericId != null) {
+            val cronRes = readFullLogByPages { offset, limit ->
+                runCatching {
+                    api.getCronLog(getAuthHeader(), numericId.toString(), offset = offset, limit = limit, tail = false)
+                        .unwrap("读取任务日志失败")
+                }.getOrElse { Result.failure(it) }
+            }
+            val cronContent = cronRes.getOrNull()
+            if (cronRes.isSuccess && !cronContent.isNullOrBlank()) return Result.success(cronContent)
+        }
+
+        // 5. 兜底：沿用原读取逻辑（老面板上通常仍是全文）
+        return getLogDetail(path, file)
     }
 
     // ---------------------------------------------------------------- 9.5 仪表盘

@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import com.panel.app.data.logger.AppLogger
+import com.panel.app.data.remote.NetworkClient
 import com.panel.app.script.LocalScriptFeature
 import com.panel.app.util.MirrorManager
 import dagger.hilt.android.HiltAndroidApp
@@ -22,6 +23,11 @@ class PanelApp : Application() {
         AppLogger.init(this)
         // 下载加速镜像管理中心（须先于 LocalScriptKit，PyPI 镜像 provider 依赖其 SP）
         MirrorManager.init(this)
+        // 网络安全策略：默认信任自签名证书，保持局域网面板可用；设置页可切换为严格校验
+        NetworkClient.setAllowInsecureTls(
+            getSharedPreferences("panel_hub_prefs", MODE_PRIVATE)
+                .getBoolean("allow_insecure_tls", true)
+        )
         // 本地脚本引擎（JS/Python）与依赖管理装配（standard 变体为空实现）
         localScriptFeature.init(this)
 

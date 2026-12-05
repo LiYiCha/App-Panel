@@ -1,8 +1,16 @@
 package com.panel.app.ui.screens
 
+import android.content.ClipData
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -13,6 +21,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.core.content.FileProvider
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -33,10 +42,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.panel.app.ui.components.ActionButtonSmall
 import com.panel.app.ui.viewmodel.MainViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 private const val MAX_LOG_CHARS = 1024 * 1024  // 与前端 MAX_LOG_VIEW_CHARS 一致（1MB）
+
+/** 面板无日志时返回的占位文案，导出时按空日志处理 */
+private val EMPTY_LOG_PLACEHOLDERS = setOf(
+    "暂无日志内容",
+    "暂无运行日志输出",
+    "暂无任务执行日志记录",
+    "任务正在运行中，正在等待日志输出..."
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -61,11 +81,117 @@ fun LogViewerScreen(
         else null
     }
     var logContent by remember { mutableStateOf(if (initialContent.isNotBlank()) initialContent else (cachedLog ?: "")) }
+    // 实时流超 1MB 时页面只保留末尾，仅影响显示；导出会重新从面板读取完整日志
+    var isDisplayTruncated by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(initialContent.isBlank() && cachedLog.isNullOrBlank()) }
     var searchQuery by remember { mutableStateOf("") }
     var isSearchOpen by remember { mutableStateOf(false) }
     val prefs = remember { context.getSharedPreferences("log_viewer_prefs", Context.MODE_PRIVATE) }
     var fontSizeSp by remember { mutableFloatStateOf(prefs.getFloat("font_size", 11f)) }
+    var showLogMenu by remember { mutableStateOf(false) }
+    var pendingLogSave by remember { mutableStateOf<String?>(null) }
+    // 导出的是重新从面板拉取的完整日志，可能比页面显示的多（页面超 1MB 只保留末尾）
+    var isExporting by remember { mutableStateOf(false) }
+
+    // Android 9 及以下用系统“另存为”避免申请存储权限
+    val createLogDocLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        val content = pendingLogSave
+        pendingLogSave = null
+        if (uri != null && content != null) {
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use {
+                    it.write(content.toByteArray(Charsets.UTF_8))
+                } ?: error("无法写入文件")
+            }.onSuccess {
+                Toast.makeText(context, "日志已保存", Toast.LENGTH_SHORT).show()
+            }.onFailure { e ->
+                Toast.makeText(context, "保存失败：${e.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun logFileName(): String {
+        val base = title.ifBlank {
+            taskId.ifBlank { logPath.ifBlank { "log" } }
+        }.substringAfterLast('/')
+        val safe = base.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").trim('_')
+            .ifBlank { "log" }
+        return if (safe.endsWith(".log", true) || safe.endsWith(".txt", true)) safe else "$safe.log"
+    }
+
+    /**
+     * 下载/分享前先向面板重新读取完整日志。
+     * 页面里的 logContent 在流式更新时超 1MB 会截尾（只保留末尾），直接导出会丢内容。
+     */
+    fun exportFullLog(action: (String) -> Unit) {
+        if (isExporting) return
+        isExporting = true
+        viewModel.loadFullLogForExport(logPath, taskId) { result ->
+            isExporting = false
+            val content = result.getOrNull()
+            if (result.isFailure || content.isNullOrBlank() || content.trim() in EMPTY_LOG_PLACEHOLDERS) {
+                val reason = result.exceptionOrNull()?.message ?: "日志为空"
+                Toast.makeText(context, "读取完整日志失败：$reason", Toast.LENGTH_LONG).show()
+                return@loadFullLogForExport
+            }
+            action(content)
+        }
+    }
+
+    fun downloadLog() {
+        val name = logFileName()
+        exportFullLog { content ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching { saveLogToDownloads(context, name, content) }
+                    }
+                    result.onSuccess { path ->
+                        Toast.makeText(context, "已保存完整日志到 $path", Toast.LENGTH_LONG).show()
+                    }.onFailure { e ->
+                        Toast.makeText(context, "保存失败：${e.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } else {
+                pendingLogSave = content
+                createLogDocLauncher.launch(name)
+            }
+        }
+    }
+
+    fun shareLog() {
+        val name = logFileName()
+        exportFullLog { content ->
+            scope.launch {
+                val uriResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val dir = File(context.cacheDir, "log_share").apply { mkdirs() }
+                        val file = File(dir, name)
+                        file.writeText(content)
+                        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    }
+                }
+                uriResult.onSuccess { uri ->
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        putExtra(Intent.EXTRA_SUBJECT, name)
+                        clipData = ClipData.newUri(context.contentResolver, name, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    runCatching {
+                        context.startActivity(Intent.createChooser(send, "分享日志"))
+                    }.onFailure { e ->
+                        Toast.makeText(context, "分享失败：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+                    }
+                }.onFailure { e ->
+                    Toast.makeText(context, "分享失败：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
 
     fun updateFontSize(newSize: Float) {
         val clamped = newSize.coerceIn(8f, 22f)
@@ -81,11 +207,13 @@ fun LogViewerScreen(
             val dirPath = if (normalized.contains('/')) normalized.substringBeforeLast('/') else ""
             viewModel.loadServerLogDetail(dirPath, fileName, fallbackTaskId = taskId) { content ->
                 logContent = content
+                isDisplayTruncated = false
                 if (!silent) isLoading = false
             }
         } else if (taskId.isNotBlank()) {
             viewModel.getTaskLog(taskId) { content ->
                 logContent = content
+                isDisplayTruncated = false
                 if (!silent) isLoading = false
             }
         } else {
@@ -130,9 +258,11 @@ fun LogViewerScreen(
                     }
                 }
                 .collect { latest ->
-                    // 与前端一致：超 1MB 时截取末尾部分，避免内存溢出
+                    // 与前端一致：超 1MB 时截取末尾部分，避免内存溢出（仅影响显示，导出会读完整日志）
                     if (latest.isNotBlank()) {
-                        logContent = if (latest.length > MAX_LOG_CHARS) latest.takeLast(MAX_LOG_CHARS) else latest
+                        val truncated = latest.length > MAX_LOG_CHARS
+                        isDisplayTruncated = truncated
+                        logContent = if (truncated) latest.takeLast(MAX_LOG_CHARS) else latest
                     }
                     android.util.Log.d("QLStream", "UI collect: len=${latest.length}")
                     isLoading = false
@@ -245,6 +375,60 @@ fun LogViewerScreen(
                             )
                         }
                     }
+                    if (isExporting) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(end = 8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "读取完整日志",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        Box {
+                            ActionButtonSmall(
+                                icon = Icons.Default.MoreVert,
+                                label = "更多",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                onClick = { showLogMenu = true }
+                            )
+                            DropdownMenu(
+                                expanded = showLogMenu,
+                                onDismissRequest = { showLogMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("下载日志", fontSize = 12.sp) },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    },
+                                    enabled = logContent.isNotEmpty(),
+                                    onClick = {
+                                        showLogMenu = false
+                                        downloadLog()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("分享日志", fontSize = 12.sp) },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    },
+                                    enabled = logContent.isNotEmpty(),
+                                    onClick = {
+                                        showLogMenu = false
+                                        shareLog()
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
             )
         }
@@ -297,6 +481,23 @@ fun LogViewerScreen(
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         shape = RoundedCornerShape(8.dp)
                     )
+                }
+
+                if (isDisplayTruncated) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "日志超过 1MB，页面仅显示末尾部分；下载/分享会保存完整日志",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
                 }
 
                 Crossfade(
@@ -417,4 +618,33 @@ fun LogViewerScreen(
             }
         }
     }
+}
+
+/** 写入系统下载目录（Android 10+ 分区存储，无需存储权限） */
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+private fun saveLogToDownloads(context: Context, fileName: String, content: String): String {
+    val resolver = context.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+        put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+    }
+    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        ?: error("无法创建下载文件")
+    try {
+        resolver.openOutputStream(uri)?.use {
+            it.write(content.toByteArray(Charsets.UTF_8))
+        } ?: error("无法写入下载文件")
+        resolver.update(
+            uri,
+            ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+            null,
+            null
+        )
+    } catch (e: Exception) {
+        runCatching { resolver.delete(uri, null, null) }
+        throw e
+    }
+    return "下载目录/$fileName"
 }

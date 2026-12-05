@@ -103,6 +103,15 @@ data class MainUiState(
     val loadingScriptDirs: Set<String> = emptySet(),
     val expandedHistoryScripts: Set<String> = emptySet(),
     val toastMessage: String? = null,
+    /** 最近一次数据刷新失败信息及所属范围，供顶部错误条与重试按钮使用 */
+    val lastRefreshError: String? = null,
+    val lastRefreshErrorScope: RefreshScope? = null,
+    /** 正在保存的脚本路径，用于禁用保存按钮并显示“保存中” */
+    val savingScriptPath: String? = null,
+    /** 配置文件保存中，用于禁用保存按钮 */
+    val isSavingConfig: Boolean = false,
+    /** 是否信任自签名证书（默认开启，兼容局域网 HTTPS 面板） */
+    val allowInsecureTls: Boolean = true,
     /** 非空表示该面板开启了两步验证，等待用户输入动态验证码 */
     val otpPendingPanel: PanelInstance? = null,
     /** 非空表示自动重登已确认失败（密码错误等认证类原因，非网络），UI 应回到该面板的登录页 */
@@ -426,6 +435,7 @@ class MainViewModel @Inject constructor(
         return MainUiState(
             isDarkTheme = isDark,
             isDevMode = isDev,
+            allowInsecureTls = prefs.getBoolean("allow_insecure_tls", true),
             runningCardAnim = runningCardAnim,
             isDatabaseReady = cachedPanels.isNotEmpty(),
             panels = cachedPanels,
@@ -671,6 +681,14 @@ class MainViewModel @Inject constructor(
         scopes: Set<RefreshScope>? = null
     ) {
         viewModelScope.launch {
+            // 对应范围开始重新拉取时收起旧错误条，避免提示过期
+            val errorScope = _uiState.value.lastRefreshErrorScope
+            if (errorScope != null && (scopes == null || scopes.contains(errorScope))) {
+                _uiState.value = _uiState.value.copy(
+                    lastRefreshError = null,
+                    lastRefreshErrorScope = null
+                )
+            }
             // 若面板无凭证，尝试使用已存账号密码静默认证；若无凭据直接停止，避免发空请求被 401 拦截
             var activePanel = panel
             if (activePanel.token.isNullOrEmpty()) {
@@ -1006,7 +1024,9 @@ class MainViewModel @Inject constructor(
                     )
                     _uiState.value = _uiState.value.copy(
                         isLoading = false,
-                        toastMessage = "任务列表刷新失败: ${e.message}"
+                        toastMessage = "任务列表刷新失败: ${e.message}",
+                        lastRefreshError = "任务列表刷新失败: ${e.message}",
+                        lastRefreshErrorScope = RefreshScope.TASKS
                     )
                 }
             )
@@ -1052,7 +1072,9 @@ class MainViewModel @Inject constructor(
                     )
                     _uiState.value = _uiState.value.copy(
                         isLoading = false,
-                        toastMessage = "订阅列表刷新失败: ${e.message}"
+                        toastMessage = "订阅列表刷新失败: ${e.message}",
+                        lastRefreshError = "订阅列表刷新失败: ${e.message}",
+                        lastRefreshErrorScope = RefreshScope.SUBS
                     )
                 }
             )
@@ -1098,7 +1120,9 @@ class MainViewModel @Inject constructor(
                     )
                     _uiState.value = _uiState.value.copy(
                         isLoading = false,
-                        toastMessage = "环境变量刷新失败: ${e.message}"
+                        toastMessage = "环境变量刷新失败: ${e.message}",
+                        lastRefreshError = "环境变量刷新失败: ${e.message}",
+                        lastRefreshErrorScope = RefreshScope.ENVS
                     )
                 }
             )
@@ -1144,7 +1168,9 @@ class MainViewModel @Inject constructor(
                     )
                     _uiState.value = _uiState.value.copy(
                         isLoading = false,
-                        toastMessage = "脚本文件树刷新失败: ${e.message}"
+                        toastMessage = "脚本文件树刷新失败: ${e.message}",
+                        lastRefreshError = "脚本文件树刷新失败: ${e.message}",
+                        lastRefreshErrorScope = RefreshScope.SCRIPTS
                     )
                 }
             )
@@ -1192,7 +1218,9 @@ class MainViewModel @Inject constructor(
                     _uiState.value = _uiState.value.copy(
                         isLoading = false,
                         depsLoadError = e.message,
-                        toastMessage = "依赖列表刷新失败: ${e.message}"
+                        toastMessage = "依赖列表刷新失败: ${e.message}",
+                        lastRefreshError = "依赖列表刷新失败: ${e.message}",
+                        lastRefreshErrorScope = RefreshScope.DEPS
                     )
                 }
             )
@@ -1747,14 +1775,28 @@ class MainViewModel @Inject constructor(
     }
 
     fun saveConfigFile(path: String, content: String) {
+        if (_uiState.value.isSavingConfig) return
+        _uiState.value = _uiState.value.copy(isSavingConfig = true)
         viewModelScope.launch {
-            val res = repository.getAdapter(getActivePanel()).saveConfig(path, content)
-            if (res.isSuccess) {
-                _uiState.value = _uiState.value.copy(configContent = content, toastMessage = "配置文件 [$path] 保存成功！")
-            } else {
-                _uiState.value = _uiState.value.copy(configContent = content, toastMessage = "配置已同步保存")
+            try {
+                val res = repository.getAdapter(getActivePanel()).saveConfig(path, content)
+                if (res.isSuccess) {
+                    _uiState.value = _uiState.value.copy(
+                        configContent = content,
+                        toastMessage = "配置文件 [$path] 保存成功！"
+                    )
+                } else {
+                    val err = res.exceptionOrNull()?.message ?: "未知错误"
+                    // 失败时保留本地内容，但提示必须明确，不能伪装成“已保存”
+                    _uiState.value = _uiState.value.copy(
+                        configContent = content,
+                        toastMessage = "配置保存失败: $err"
+                    )
+                }
+                persistCurrentStateToDiskCache()
+            } finally {
+                _uiState.value = _uiState.value.copy(isSavingConfig = false)
             }
-            persistCurrentStateToDiskCache()
         }
     }
 
@@ -2716,17 +2758,26 @@ class MainViewModel @Inject constructor(
     }
 
     fun saveScript(path: String, content: String) {
+        // 防重复保存：按钮点击后到请求返回前忽略第二次点击
+        if (_uiState.value.savingScriptPath != null) return
+        _uiState.value = _uiState.value.copy(savingScriptPath = path)
         viewModelScope.launch {
-            val res = repository.getAdapter(getActivePanel()).saveScript(path, content)
-            if (res.isSuccess) {
-                // 同步回写脚本缓存，否则保存后退出再进入，读到的仍是旧内容
-                val updatedCache = _uiState.value.scriptViewerCache + (path to content)
-                _uiState.value = _uiState.value.copy(
-                    scriptViewerCache = updatedCache,
-                    toastMessage = "脚本 [$path] 保存成功！"
-                )
-            } else {
-                _uiState.value = _uiState.value.copy(toastMessage = "保存失败: ${res.exceptionOrNull()?.message}")
+            try {
+                val res = repository.getAdapter(getActivePanel()).saveScript(path, content)
+                if (res.isSuccess) {
+                    // 同步回写脚本缓存，否则保存后退出再进入，读到的仍是旧内容
+                    val updatedCache = _uiState.value.scriptViewerCache + (path to content)
+                    _uiState.value = _uiState.value.copy(
+                        scriptViewerCache = updatedCache,
+                        toastMessage = "脚本 [$path] 保存成功！"
+                    )
+                } else {
+                    _uiState.value = _uiState.value.copy(
+                        toastMessage = "保存失败: ${res.exceptionOrNull()?.message}"
+                    )
+                }
+            } finally {
+                _uiState.value = _uiState.value.copy(savingScriptPath = null)
             }
         }
     }
@@ -2879,8 +2930,95 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun clearToast() {
-        _uiState.value = _uiState.value.copy(toastMessage = null)
+    /**
+     * 导出日志专用：绕过页面显示的 1MB 尾部截断，从面板重新读取完整日志。
+     * 优先按日志文件路径读取完整文件；文件读不到时退回该任务/实例的完整任务日志。
+     * 完整日志可能很大，这里不写入 UI 状态缓存，只回调给调用方立即写盘/分享。
+     */
+    fun loadFullLogForExport(logPath: String, taskId: String, onResult: (Result<String>) -> Unit) {
+        viewModelScope.launch {
+            val adapter = repository.getAdapter(getActivePanel())
+            val normalized = logPath.replace('\\', '/')
+            val result = if (normalized.isNotBlank()) {
+                val fileName = normalized.substringAfterLast('/')
+                val dirPath = if (normalized.contains('/')) normalized.substringBeforeLast('/') else ""
+                val fileRes = adapter.getFullLogDetail(dirPath, fileName)
+                val fileContent = fileRes.getOrNull()
+                if (fileRes.isSuccess && !isPlaceholderLog(fileContent)) {
+                    fileRes
+                } else if (taskId.isNotBlank()) {
+                    loadFullTaskLog(adapter, taskId)
+                } else {
+                    fileRes
+                }
+            } else if (taskId.isNotBlank()) {
+                loadFullTaskLog(adapter, taskId)
+            } else {
+                Result.failure(Exception("缺少日志定位信息"))
+            }
+            onResult(result)
+        }
+    }
+
+    private suspend fun loadFullTaskLog(
+        adapter: com.panel.app.data.adapter.IPanelAdapter,
+        taskNameOrId: String
+    ): Result<String> {
+        val matchedTask = _uiState.value.tasks.firstOrNull { it.id == taskNameOrId }
+            ?: _uiState.value.tasks.firstOrNull { it.name.equals(taskNameOrId, ignoreCase = true) }
+        val realId = matchedTask?.id ?: taskNameOrId
+        val res = adapter.getFullTaskLog(realId)
+        val content = res.getOrNull()
+        return if (res.isSuccess && content != null && !isPlaceholderLog(content)) {
+            Result.success(content)
+        } else {
+            Result.failure(res.exceptionOrNull() ?: Exception("日志为空"))
+        }
+    }
+
+    private fun isPlaceholderLog(content: String?): Boolean {
+        if (content.isNullOrBlank()) return true
+        return content.trim() in setOf(
+            "暂无日志内容",
+            "暂无运行日志输出",
+            "暂无任务执行日志记录",
+            "任务正在运行中，正在等待日志输出..."
+        )
+    }
+
+    fun clearToast(message: String? = null) {
+        // 只清除 UI 已经展示的那条；避免把刚到达的新提示一起清掉
+        if (message == null || _uiState.value.toastMessage == message) {
+            _uiState.value = _uiState.value.copy(toastMessage = null)
+        }
+    }
+
+    fun clearRefreshError() {
+        _uiState.value = _uiState.value.copy(lastRefreshError = null, lastRefreshErrorScope = null)
+    }
+
+    /** 切换证书校验策略：关闭自签名信任后立即重建适配器并重新拉取当前面板 */
+    fun setAllowInsecureTls(enabled: Boolean) {
+        if (_uiState.value.allowInsecureTls == enabled) return
+        prefs.edit { putBoolean("allow_insecure_tls", enabled) }
+        com.panel.app.data.remote.NetworkClient.setAllowInsecureTls(enabled)
+        repository.invalidateAllAdapters()
+        _uiState.value = _uiState.value.copy(
+            allowInsecureTls = enabled,
+            toastMessage = if (enabled) {
+                "已允许自签名证书，正在重新连接..."
+            } else {
+                "已启用严格证书校验，正在重新连接..."
+            }
+        )
+        refreshPanelRemoteData(getActivePanel())
+    }
+
+    /** 顶部错误条的重试入口：按失败范围重新拉取当前面板数据 */
+    fun retryLastRefresh() {
+        val scope = _uiState.value.lastRefreshErrorScope ?: return
+        _uiState.value = _uiState.value.copy(lastRefreshError = null, lastRefreshErrorScope = null)
+        refreshPanelRemoteData(getActivePanel(), scopes = setOf(scope))
     }
 
     /**

@@ -49,9 +49,10 @@ private data class PermissionState(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppPermissionsScreen(
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    preview: Boolean = false
 ) {
-    BackHandler { onBack() }
+    BackHandler(enabled = !preview) { onBack() }
     val context = LocalContext.current
 
     // 实时状态：进入页面与从系统设置返回时刷新
@@ -155,7 +156,7 @@ fun AppPermissionsScreen(
                 title = "通知权限",
                 desc = "任务执行通知、更新提醒推送",
                 granted = perms.notificationEnabled,
-                onClick = { openNotificationSettings(context) }
+                onClick = { if (!preview) openNotificationSettings(context) }
             )
             PermissionCard(
                 icon = Icons.Default.AppRegistration,
@@ -164,7 +165,7 @@ fun AppPermissionsScreen(
                 title = "安装未知应用",
                 desc = "从应用内下载并安装更新包",
                 granted = perms.canInstallPackages,
-                onClick = { openInstallSettings(context) }
+                onClick = { if (!preview) openInstallSettings(context) }
             )
 
             // ===== 存储 =====
@@ -177,7 +178,7 @@ fun AppPermissionsScreen(
                 desc = "使用应用专属目录（Android/media），无需手动授权",
                 granted = true,
                 grantedLabel = "无需授权",
-                onClick = { openAppSettings(context) }
+                onClick = { if (!preview) openAppSettings(context) }
             )
 
             // ===== 更多 =====
@@ -186,7 +187,7 @@ fun AppPermissionsScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable {
+                    .clickable(enabled = !preview) {
                         runCatching {
                             context.startActivity(
                                 Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {

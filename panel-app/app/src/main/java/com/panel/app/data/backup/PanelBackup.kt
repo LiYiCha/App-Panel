@@ -60,7 +60,7 @@ data class BackupLocalScript(
     val content: String
 )
 
-/** 面板实例（v2）：含登录凭据，备份文件为明文，需用户自行妥善保管 */
+/** 面板实例（v2）：含登录凭据，备份文件可选择密码加密；明文导出需用户自行妥善保管 */
 data class BackupPanelInstance(
     val name: String,
     val type: String,

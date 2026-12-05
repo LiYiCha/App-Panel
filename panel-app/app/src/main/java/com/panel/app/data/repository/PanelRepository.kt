@@ -115,6 +115,14 @@ class PanelRepository @Inject constructor(
         }
     }
 
+    /** 网络安全设置变更后清空全部适配器，强制使用新 client 重建 */
+    fun invalidateAllAdapters() {
+        synchronized(this) {
+            adapterCache.clear()
+            adapterFingerprints.clear()
+        }
+    }
+
     suspend fun testAuthenticate(panel: PanelInstance): Result<String> {
         val adapter = getAdapter(panel)
         return adapter.authenticate()

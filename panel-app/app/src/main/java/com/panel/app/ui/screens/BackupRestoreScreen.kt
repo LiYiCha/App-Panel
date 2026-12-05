@@ -19,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -30,7 +31,11 @@ import com.panel.app.data.backup.BackupScript
 import com.panel.app.data.backup.BackupTask
 import com.panel.app.data.backup.PreviewRestoreData
 import com.panel.app.data.backup.RestoreReport
+import com.panel.app.data.security.BackupCipher
 import com.panel.app.ui.viewmodel.MainViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 备份与恢复（二级页面）。
@@ -49,6 +54,7 @@ fun BackupRestoreScreen(
 
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
+    val scope = rememberCoroutineScope()
 
     var includeTasks by remember { mutableStateOf(true) }
     var includeEnvs by remember { mutableStateOf(true) }
@@ -59,6 +65,11 @@ fun BackupRestoreScreen(
     var includePanels by remember { mutableStateOf(false) }
     var isWorking by remember { mutableStateOf(false) }
     var reports by remember { mutableStateOf<List<RestoreReport>>(emptyList()) }
+    var showExportPasswordDialog by remember { mutableStateOf(false) }
+    var exportPassword by remember { mutableStateOf<String?>(null) }
+    var showImportPasswordDialog by remember { mutableStateOf(false) }
+    var pendingImportJson by remember { mutableStateOf<String?>(null) }
+    var importPasswordError by remember { mutableStateOf<String?>(null) }
 
     // 本地脚本库条目数（standard 变体为 null，隐藏该类别）
     val localScriptCount = remember { viewModel.localScriptBackupCount() }
@@ -75,23 +86,33 @@ fun BackupRestoreScreen(
     var selectedLocalScripts by remember { mutableStateOf<List<BackupLocalScript>>(emptyList()) }
     var selectedPanels by remember { mutableStateOf<List<BackupPanelInstance>>(emptyList()) }
 
-    fun writeToUri(uri: Uri, text: String) {
-        runCatching {
-            context.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
-        }.onSuccess {
-            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                Toast.makeText(context, "备份文件已保存", Toast.LENGTH_SHORT).show()
+    /** PBKDF2 + AES-GCM 加密与文件写入都比较重，统一下放到 IO 线程，避免卡住主线程 */
+    fun writeToUri(uri: Uri, text: String, encrypted: Boolean) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
+                        ?: error("无法写入文件")
+                }
             }
-        }.onFailure {
-            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                Toast.makeText(context, "保存失败: ${it.message}", Toast.LENGTH_SHORT).show()
+            result.onSuccess {
+                Toast.makeText(
+                    context,
+                    if (encrypted) "加密备份已保存" else "备份文件已保存",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }.onFailure { e ->
+                Toast.makeText(context, "保存失败: ${e.message}", Toast.LENGTH_LONG).show()
             }
+            isWorking = false
         }
     }
 
-    fun readFromUri(uri: Uri): String? = runCatching {
-        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-    }.getOrNull()
+    suspend fun readFromUri(uri: Uri): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+        }.getOrNull()
+    }
 
     fun handleImportSuccess(data: PreviewRestoreData?) {
         isWorking = false
@@ -117,16 +138,31 @@ fun BackupRestoreScreen(
     ) { uri ->
         if (uri != null && !isWorking) {
             isWorking = true
+            val password = exportPassword
             viewModel.buildBackup(
                 includeTasks, includeEnvs, includeScripts, includeConfigs,
                 includeLocalScripts, includePanels, includeEnvSegRules
             ) { json ->
-                writeToUri(uri, json ?: "")
-                isWorking = false
                 if (json == null) {
+                    isWorking = false
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                         Toast.makeText(context, "备份内容收集失败，请检查面板连接", Toast.LENGTH_SHORT).show()
                     }
+                    return@buildBackup
+                }
+                scope.launch {
+                    val encrypted = !password.isNullOrEmpty()
+                    val payload = withContext(Dispatchers.IO) {
+                        runCatching {
+                            if (encrypted) BackupCipher.encrypt(json, password.orEmpty()) else json
+                        }
+                    }.getOrElse { e ->
+                        isWorking = false
+                        Toast.makeText(context, "加密失败: ${e.message}", Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    writeToUri(uri, payload, encrypted)
+                    exportPassword = null
                 }
             }
         }
@@ -136,18 +172,26 @@ fun BackupRestoreScreen(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val json = readFromUri(uri)
-            if (json == null) {
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    Toast.makeText(context, "读取备份文件失败", Toast.LENGTH_SHORT).show()
-                }
-                return@rememberLauncherForActivityResult
-            }
             isWorking = true
-            // 重置状态
             previewData = null
-            val parsed = viewModel.previewRestore(json)
-            handleImportSuccess(parsed)
+            scope.launch {
+                val json = readFromUri(uri)
+                if (json == null) {
+                    isWorking = false
+                    Toast.makeText(context, "读取备份文件失败", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                if (BackupCipher.isEncrypted(json)) {
+                    pendingImportJson = json
+                    importPasswordError = null
+                    showImportPasswordDialog = true
+                    isWorking = false
+                    return@launch
+                }
+                // 备份可能包含大量脚本，JSON 解析同样放 IO 线程
+                val parsed = withContext(Dispatchers.IO) { viewModel.previewRestore(json) }
+                handleImportSuccess(parsed)
+            }
         }
     }
 
@@ -160,7 +204,7 @@ fun BackupRestoreScreen(
                 title = {
                     Column {
                         Text("备份与恢复", fontSize = 15.sp, style = MaterialTheme.typography.titleMedium)
-                        Text("可跨手机、跨面板迁移数据", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("可跨手机迁移，支持密码加密", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
                 navigationIcon = {
@@ -252,7 +296,7 @@ fun BackupRestoreScreen(
                                 onCheckedChange = { includePanels = it },
                                 icon = Icons.Default.Dns,
                                 title = "面板实例",
-                                subtitle = "名称 / 地址 / 类型 / 凭据（明文，谨慎分享）",
+                                subtitle = "名称 / 地址 / 类型 / 凭据（建议开启加密备份）",
                                 count = uiState.panels.size
                             )
                         }
@@ -271,7 +315,7 @@ fun BackupRestoreScreen(
                                     }
                                     return@Button
                                 }
-                                exportLauncher.launch("panel-backup-${System.currentTimeMillis()}.json")
+                                showExportPasswordDialog = true
                             },
                             enabled = !isWorking,
                             modifier = Modifier.weight(1f),
@@ -538,10 +582,154 @@ fun BackupRestoreScreen(
             }
         }
     }
+
+    if (showExportPasswordDialog) {
+        BackupExportPasswordDialog(
+            onDismiss = { showExportPasswordDialog = false },
+            onConfirm = { password ->
+                exportPassword = password
+                showExportPasswordDialog = false
+                exportLauncher.launch("panel-backup-${System.currentTimeMillis()}.json")
+            }
+        )
+    }
+
+    if (showImportPasswordDialog) {
+        BackupImportPasswordDialog(
+            error = importPasswordError,
+            onDismiss = {
+                showImportPasswordDialog = false
+                pendingImportJson = null
+                importPasswordError = null
+            },
+            onConfirm = { password ->
+                val envelope = pendingImportJson
+                if (envelope != null) {
+                    scope.launch {
+                        // PBKDF2 迭代次数较高，解密与解析都放 IO 线程
+                        withContext(Dispatchers.IO) { BackupCipher.decrypt(envelope, password) }
+                            .onSuccess { plain ->
+                                showImportPasswordDialog = false
+                                pendingImportJson = null
+                                importPasswordError = null
+                                isWorking = true
+                                val parsed = withContext(Dispatchers.IO) { viewModel.previewRestore(plain) }
+                                handleImportSuccess(parsed)
+                            }
+                            .onFailure {
+                                importPasswordError = "密码错误或备份文件已损坏"
+                            }
+                    }
+                }
+            }
+        )
+    }
 }
 
 private fun countFiles(node: com.panel.app.data.model.ScriptNode): Int =
     if (node.isDir) (node.children?.sumOf { countFiles(it) } ?: 0) else 1
+
+@Composable
+private fun BackupExportPasswordDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (String?) -> Unit
+) {
+    var password by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("备份加密", fontSize = 15.sp) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "设置备份密码；留空则导出未加密 JSON。",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it; error = null },
+                    label = { Text("密码") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = confirmPassword,
+                    onValueChange = { confirmPassword = it; error = null },
+                    label = { Text("确认密码") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                error?.let {
+                    Text(it, fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (password.isNotEmpty() && password != confirmPassword) {
+                    error = "两次输入的密码不一致"
+                } else {
+                    onConfirm(password.ifEmpty { null })
+                }
+            }) {
+                Text("开始备份")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun BackupImportPasswordDialog(
+    error: String?,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var password by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("加密备份", fontSize = 15.sp) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "该备份已加密，请输入导出时设置的密码。",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("密码") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (error != null) {
+                    Text(error, fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = password.isNotEmpty(),
+                onClick = { onConfirm(password) }
+            ) {
+                Text("解密并预览")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
 
 /** 可逐项勾选的列表卡片 */
 @Composable

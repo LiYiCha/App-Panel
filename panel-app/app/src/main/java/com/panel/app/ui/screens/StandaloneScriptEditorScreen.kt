@@ -8,14 +8,24 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.positionChanged
 
+import android.content.ClipData
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.core.content.FileProvider
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -39,7 +49,10 @@ import com.panel.app.ui.components.ActionButtonSmall
 import com.panel.app.ui.components.CodeSyntaxVisualTransformation
 import com.panel.app.ui.viewmodel.MainViewModel
 import com.panel.app.util.CronExpressionDescriber
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -47,6 +60,8 @@ fun StandaloneScriptEditorScreen(
     scriptName: String,
     initialContent: String = "",
     loadError: String? = null,
+    isLoading: Boolean = false,
+    isSaving: Boolean = false,
     onRetry: (() -> Unit)? = null,
     viewModel: MainViewModel? = null,
     onSave: ((String) -> Unit)? = null,
@@ -66,6 +81,28 @@ fun StandaloneScriptEditorScreen(
     var isEditable by remember { mutableStateOf(false) }
     var showAddToTaskDialog by remember { mutableStateOf(false) }
     var showLargeFileEditWarning by remember { mutableStateOf(false) }
+    var showMoreMenu by remember { mutableStateOf(false) }
+    var pendingSaveContent by remember { mutableStateOf<String?>(null) }
+
+    // Android 9 及以下无分区存储，写公共下载目录需要存储权限；
+    // 改为系统“另存为”对话框，免权限且用户仍可保存到下载目录。
+    val createDocLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        val content = pendingSaveContent
+        pendingSaveContent = null
+        if (uri != null && content != null) {
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use {
+                    it.write(content.toByteArray(Charsets.UTF_8))
+                } ?: error("无法写入文件")
+            }.onSuccess {
+                Toast.makeText(context, "脚本已保存", Toast.LENGTH_SHORT).show()
+            }.onFailure { e ->
+                Toast.makeText(context, "保存失败：${e.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     // 使用 TextFieldValue 保留选区和光标状态，杜绝纯 String 重组时光标被置零的问题
     var textFieldValue by remember(initialContent) {
@@ -131,6 +168,59 @@ fun StandaloneScriptEditorScreen(
 
     val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
 
+    fun downloadScript() {
+        if (codeText.isEmpty()) return
+        val fileName = scriptName.substringAfterLast('/')
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val content = codeText
+            coroutineScope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching { saveScriptToDownloads(context, fileName, content) }
+                }
+                result.onSuccess { path ->
+                    Toast.makeText(context, "已保存到 $path", Toast.LENGTH_LONG).show()
+                }.onFailure { e ->
+                    Toast.makeText(context, "保存失败：${e.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                }
+            }
+        } else {
+            pendingSaveContent = codeText
+            createDocLauncher.launch(fileName)
+        }
+    }
+
+    fun shareScript() {
+        if (codeText.isEmpty()) return
+        val fileName = scriptName.substringAfterLast('/')
+        val content = codeText
+        coroutineScope.launch {
+            val uriResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = File(context.cacheDir, "share").apply { mkdirs() }
+                    val file = File(dir, fileName)
+                    file.writeText(content)
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                }
+            }
+            uriResult.onSuccess { uri ->
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, fileName)
+                    clipData = ClipData.newUri(context.contentResolver, fileName, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                runCatching {
+                    context.startActivity(Intent.createChooser(send, "分享脚本"))
+                }.onFailure { e ->
+                    Toast.makeText(context, "分享失败：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { e ->
+                Toast.makeText(context, "分享失败：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     val isDark = MaterialTheme.colorScheme.surface.let {
         (it.red * 0.299 + it.green * 0.587 + it.blue * 0.114) < 0.5
     }
@@ -162,7 +252,7 @@ fun StandaloneScriptEditorScreen(
                     }
                 },
                 actions = {
-                    // 顶栏图标统一带下方精简文言（ActionButtonSmall：图标 + 9sp 标签）
+                    // 顶栏统一使用 ActionButtonSmall（图标 + 9sp 标签），不再混用 IconButton/Button
                     ActionButtonSmall(
                         icon = Icons.Default.AddAlarm,
                         label = "定时",
@@ -171,7 +261,7 @@ fun StandaloneScriptEditorScreen(
                     )
                     ActionButtonSmall(
                         icon = Icons.Default.ContentCopy,
-                        label = "全部复制",
+                        label = "复制",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         onClick = {
                             clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(codeText))
@@ -184,44 +274,76 @@ fun StandaloneScriptEditorScreen(
                         tint = if (showSearchBar) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         onClick = { showSearchBar = !showSearchBar }
                     )
-                    // 缩放字号
-                    IconButton(onClick = { if (fontSizeSp > 9f) fontSizeSp -= 1f }, modifier = Modifier.size(28.dp)) {
-                        Text("A-", fontSize = 10.sp)
-                    }
-                    IconButton(onClick = { if (fontSizeSp < 30f) fontSizeSp += 1f }, modifier = Modifier.size(28.dp)) {
-                        Text("A+", fontSize = 10.sp)
-                    }
-                    if (!isEditable) {
-                        Button(
-                            onClick = {
-                                if (isLargeFile) {
-                                    showLargeFileEditWarning = true
-                                } else {
-                                    isEditable = true
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.padding(end = 4.dp).height(30.dp)
+                    Box {
+                        ActionButtonSmall(
+                            icon = Icons.Default.MoreVert,
+                            label = "更多",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            onClick = { showMoreMenu = true }
+                        )
+                        DropdownMenu(
+                            expanded = showMoreMenu,
+                            onDismissRequest = { showMoreMenu = false }
                         ) {
-                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("编辑", fontSize = 11.sp)
+                            DropdownMenuItem(
+                                text = { Text("字号减小", fontSize = 12.sp) },
+                                onClick = {
+                                    fontSizeSp = (fontSizeSp - 1f).coerceAtLeast(9f)
+                                    showMoreMenu = false
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("字号增大", fontSize = 12.sp) },
+                                onClick = {
+                                    fontSizeSp = (fontSizeSp + 1f).coerceAtMost(32f)
+                                    showMoreMenu = false
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("下载到下载目录", fontSize = 12.sp) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                enabled = codeText.isNotEmpty(),
+                                onClick = {
+                                    showMoreMenu = false
+                                    downloadScript()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("分享文件", fontSize = 12.sp) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                enabled = codeText.isNotEmpty(),
+                                onClick = {
+                                    showMoreMenu = false
+                                    shareScript()
+                                }
+                            )
                         }
-                    } else {
-                        Button(
-                            onClick = {
+                    }
+                    ActionButtonSmall(
+                        icon = if (isEditable || isSaving) Icons.Default.Save else Icons.Default.Edit,
+                        label = when {
+                            isSaving -> "保存中"
+                            isEditable -> "保存"
+                            else -> "编辑"
+                        },
+                        tint = MaterialTheme.colorScheme.primary,
+                        enabled = !isSaving,
+                        onClick = {
+                            if (isEditable) {
                                 onSave?.invoke(codeText)
                                 isEditable = false
-                                Toast.makeText(context, "脚本已保存！", Toast.LENGTH_SHORT).show()
-                            },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            modifier = Modifier.padding(end = 4.dp).height(30.dp)
-                        ) {
-                            Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("保存", fontSize = 11.sp)
+                            } else if (isLargeFile) {
+                                showLargeFileEditWarning = true
+                            } else {
+                                isEditable = true
+                            }
                         }
-                    }
+                    )
                 }
             )
             }
@@ -411,9 +533,16 @@ fun StandaloneScriptEditorScreen(
                                         }
                                     }
                                 }
-                            } else {
+                            } else if (isLoading) {
                                 Text(
                                     "正在读取脚本内容...",
+                                    fontSize = fontSizeSp.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                Text(
+                                    "文件内容为空，点击右上角「编辑」开始编写",
                                     fontSize = fontSizeSp.sp,
                                     fontFamily = FontFamily.Monospace,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -625,4 +754,42 @@ fun StandaloneScriptEditorScreen(
             }
         )
     }
+}
+
+/** 写入系统下载目录（Android 10+ 分区存储，无需存储权限） */
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+private fun saveScriptToDownloads(context: Context, fileName: String, content: String): String {
+    val resolver = context.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+        put(MediaStore.MediaColumns.MIME_TYPE, scriptMimeType(fileName))
+        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+    }
+    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        ?: error("无法创建下载文件")
+    try {
+        resolver.openOutputStream(uri)?.use {
+            it.write(content.toByteArray(Charsets.UTF_8))
+        } ?: error("无法写入下载文件")
+        resolver.update(
+            uri,
+            ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+            null,
+            null
+        )
+    } catch (e: Exception) {
+        runCatching { resolver.delete(uri, null, null) }
+        throw e
+    }
+    return "下载目录/$fileName"
+}
+
+private fun scriptMimeType(fileName: String): String = when (fileName.substringAfterLast('.', "").lowercase()) {
+    "js" -> "application/javascript"
+    "py" -> "text/x-python"
+    "sh" -> "text/x-shellscript"
+    "json" -> "application/json"
+    "txt", "md", "log" -> "text/plain"
+    else -> "application/octet-stream"
 }

@@ -1,6 +1,5 @@
 package com.panel.app.ui.screens
 
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -16,7 +15,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -42,23 +40,9 @@ fun CompactTaskDetailScreen(
     onOpenLog: (title: String, taskId: String, isRunning: Boolean) -> Unit = { _, _, _ -> },
     onOpenHistory: (taskId: String) -> Unit = {}
 ) {
-    val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
     val task = uiState.tasks.find { it.id == taskId }
         ?: UnifiedTask(taskId, "任务详情", "", "", "已就绪")
-
-    LaunchedEffect(uiState.toastMessage) {
-        uiState.toastMessage?.let {
-            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
-            viewModel.clearToast()
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            viewModel.clearToast()
-        }
-    }
 
     BackHandler { onBack() }
 
@@ -331,7 +315,20 @@ fun CompactTaskDetailScreen(
                 )
             }
 
-            // 入口 2：脚本源码（不展示文件名）
+            // 入口 2：执行历史
+            item {
+                val count = uiState.activeTaskInstances.size
+                NavigableActionCard(
+                    icon = Icons.Default.History,
+                    title = "执行历史",
+                    subtitle = "已记录 $count 条，点击查看完整历史",
+                    badge = "$count 条记录",
+                    badgeColor = MaterialTheme.colorScheme.tertiary,
+                    onClick = { onOpenHistory(task.id) }
+                )
+            }
+
+            // 入口 3：脚本源码（不展示文件名）
             item {
                 val scriptPath = extractScriptPath(task.command)
                 NavigableActionCard(
@@ -344,19 +341,6 @@ fun CompactTaskDetailScreen(
                         val path = scriptPath.ifBlank { task.name }
                         onOpenScriptEditor(path)
                     }
-                )
-            }
-
-            // 入口 3：执行历史
-            item {
-                val count = uiState.activeTaskInstances.size
-                NavigableActionCard(
-                    icon = Icons.Default.History,
-                    title = "执行历史",
-                    subtitle = "已记录 $count 条，点击查看完整历史",
-                    badge = "$count 条记录",
-                    badgeColor = MaterialTheme.colorScheme.tertiary,
-                    onClick = { onOpenHistory(task.id) }
                 )
             }
 

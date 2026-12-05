@@ -34,6 +34,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.panel.app.data.model.PanelType
@@ -84,7 +85,8 @@ fun MainFlowScreen(
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
-    val selectedTab = uiState.currentTab
+    // 引导预览固定展示任务页，避免用户切换过的真实 Tab 影响讲解内容
+    val selectedTab = if (previewTasks != null) BottomNavScreen.Tasks else uiState.currentTab
 
     val connectivityManager = remember {
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -115,7 +117,8 @@ fun MainFlowScreen(
     }
 
     var lastBackPressTime by remember { mutableLongStateOf(0L) }
-    BackHandler {
+    // 引导页会嵌入本页面作为预览；预览态不能注册返回键，否则会抢走引导页的返回语义
+    BackHandler(enabled = previewTasks == null) {
         if (selectedTab != BottomNavScreen.Tasks) {
             viewModel.selectTab(BottomNavScreen.Tasks)
         } else {
@@ -146,13 +149,6 @@ fun MainFlowScreen(
 
     val panelList = uiState.panels
     val currentPanel = panelList.getOrNull(uiState.selectedPanelIndex)
-
-    LaunchedEffect(uiState.toastMessage) {
-        uiState.toastMessage?.let {
-            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
-            viewModel.clearToast()
-        }
-    }
 
     // 面板 token 过期 + 两步验证（青龙 420 / 白虎 require_otp）：
     // 自愈链路挂起 otpPendingPanel 后，在此全局弹窗继续验证码流程，
@@ -189,8 +185,8 @@ fun MainFlowScreen(
                     }
                 },
                 actions = {
-                    // 统一置于顶部右上角，绝不占用内容主体高度；图标按钮统一带下方精简文言
-                    when (selectedTab) {
+                    // 引导预览不渲染可操作按钮，避免误触真实 ViewModel
+                    if (previewTasks == null) when (selectedTab) {
                         BottomNavScreen.Tasks -> {
                             // 多维排序（从筛选行收进顶栏）
                             TaskSortMenu(
@@ -261,8 +257,9 @@ fun MainFlowScreen(
                                 )
                                 ActionButtonSmall(
                                     icon = Icons.Default.Save,
-                                    label = "保存",
+                                    label = if (uiState.isSavingConfig) "保存中" else "保存",
                                     tint = MaterialTheme.colorScheme.primary,
+                                    enabled = !uiState.isSavingConfig,
                                     onClick = {
                                         viewModel.saveConfigFile(uiState.selectedConfigFile, uiState.configContent)
                                     }
@@ -295,7 +292,7 @@ fun MainFlowScreen(
                 current = selectedTab,
                 entries = if (localScriptEnabled) BottomNavScreen.entries
                     else BottomNavScreen.entries.filter { it != BottomNavScreen.LOCAL },
-                onSelect = { viewModel.selectTab(it) },
+                onSelect = { if (previewTasks == null) viewModel.selectTab(it) },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 24.dp)
@@ -310,7 +307,7 @@ fun MainFlowScreen(
                 .padding(innerPadding)
         ) {
             AnimatedVisibility(
-                visible = !isNetworkAvailable,
+                visible = previewTasks == null && !isNetworkAvailable,
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut()
             ) {
@@ -334,6 +331,51 @@ fun MainFlowScreen(
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onErrorContainer
                         )
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = previewTasks == null && uiState.lastRefreshError != null,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = uiState.lastRefreshError ?: "",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { viewModel.retryLastRefresh() }) {
+                            Text("重试", fontSize = 11.sp)
+                        }
+                        IconButton(
+                            onClick = { viewModel.clearRefreshError() },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "关闭",
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
                     }
                 }
             }

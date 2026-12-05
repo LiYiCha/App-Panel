@@ -102,7 +102,7 @@ class DefaultLocalScriptFeature @Inject constructor() : LocalScriptFeature {
         val context = appContext ?: error("本地脚本引擎尚未初始化")
         val script = LocalScriptKit.store.list().firstOrNull { it.name == name }
             ?: error("脚本不存在: $name")
-        ScriptRunnerService.start(context, script.lang, script.file)
+        ScriptRunnerService.start(context, script.lang, script.file, notifyOnFinish = true)
     }
 
     // ---------- 备份与恢复（设置页「备份与恢复」联动） ----------

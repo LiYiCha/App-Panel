@@ -1,5 +1,6 @@
 package com.panel.corescript.runner
 
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import android.os.Process
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.panel.corescript.engine.ExitKind
@@ -87,6 +89,7 @@ class ScriptRunnerService : Service() {
         val lang = runCatching { ScriptLang.valueOf(langName) }.getOrNull() ?: return
         val path = intent.getStringExtra(EXTRA_PATH) ?: return
         val args = intent.getStringExtra(EXTRA_ARGS)?.takeIf { it.isNotEmpty() }?.split('\n') ?: emptyList()
+        val notifyOnFinish = intent.getBooleanExtra(EXTRA_NOTIFY_ON_FINISH, false)
         val entryFile = File(path)
 
         startForegroundCompat(startId, entryFile.name, lang)
@@ -101,6 +104,11 @@ class ScriptRunnerService : Service() {
             )
             ScriptRunBus.onOutput(ConsoleLine(timeFormat.format(Date()), OutputStream.STDERR, "已有 Python 脚本在运行，请先停止后再试"))
             ScriptRunBus.onRunFinished(runId, ExitKind.FAILED, "已有 Python 脚本在运行")
+            if (notifyOnFinish) {
+                runCatching {
+                    notifyRunResult(runId, entryFile, lang, args, ExitKind.FAILED, "已有 Python 脚本在运行")
+                }
+            }
             stopSelfIfIdle()
             return
         }
@@ -162,6 +170,11 @@ class ScriptRunnerService : Service() {
                 writer.trySend(formatLine(timeFormat, OutputStream.STDOUT, "== $summary =="))
                 writer.close()
                 engine.close()
+                if (notifyOnFinish) {
+                    runCatching {
+                        notifyRunResult(runId, entryFile, lang, args, exitKind, detail)
+                    }
+                }
                 stopSelfIfIdle()
             }
         }
@@ -282,8 +295,101 @@ class ScriptRunnerService : Service() {
         }
     }
 
+    /** App 进程处于前台（有可见界面）时返回 true；仅前台服务在跑时 importance 不是 FOREGROUND */
+    private fun isAppInForeground(): Boolean {
+        val manager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        val process = manager.runningAppProcesses?.firstOrNull { it.pid == Process.myPid() } ?: return false
+        return process.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+    }
+
+    private fun ensureResultChannel() {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (manager.getNotificationChannel(RESULT_CHANNEL_ID) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    RESULT_CHANNEL_ID,
+                    "脚本运行结果",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "定时脚本执行完成提醒"
+                }
+            )
+        }
+    }
+
+    /** 定时脚本结束后发结果通知：点击进运行控制台，失败/停止可直接重试 */
+    private fun notifyRunResult(
+        runId: String,
+        scriptFile: File,
+        lang: ScriptLang,
+        args: List<String>,
+        exitKind: ExitKind,
+        detail: String?
+    ) {
+        // 用户正在使用 App 时不弹结果通知，避免打断当前界面；控制台内可直接看到结果
+        if (isAppInForeground()) return
+        ensureResultChannel()
+        val success = exitKind == ExitKind.SUCCESS
+        val title = when (exitKind) {
+            ExitKind.SUCCESS -> "定时脚本执行成功"
+            ExitKind.STOPPED -> "定时脚本已停止"
+            ExitKind.FAILED -> "定时脚本执行失败"
+        }
+        val text = buildString {
+            append(scriptFile.name)
+            if (!success && !detail.isNullOrBlank()) {
+                append(" · ")
+                append(detail)
+            }
+        }
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(EXTRA_OPEN_ROUTE, "local_console/${android.net.Uri.encode(runId)}")
+        }
+        val contentIntent = launchIntent?.let {
+            PendingIntent.getActivity(
+                this,
+                runId.hashCode(),
+                it,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        val builder = NotificationCompat.Builder(this, RESULT_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+        if (contentIntent != null) builder.setContentIntent(contentIntent)
+
+        if (!success) {
+            val retryRunId = generateRunId()
+            val retryIntent = buildRunIntent(
+                context = this,
+                runId = retryRunId,
+                lang = lang,
+                scriptFile = scriptFile,
+                args = args,
+                notifyOnFinish = true
+            )
+            val retryPending = PendingIntent.getForegroundService(
+                this,
+                retryRunId.hashCode(),
+                retryIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, "重试", retryPending)
+        }
+
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+            .notify(runId.hashCode(), builder.build())
+    }
+
     companion object {
         private const val CHANNEL_ID = "channel_script_run"
+        private const val RESULT_CHANNEL_ID = "channel_script_result"
         private const val NOTIFICATION_ID = 2001
 
         /** 单次运行日志文件大小上限 */
@@ -303,18 +409,40 @@ class ScriptRunnerService : Service() {
         private const val EXTRA_LANG = "lang"
         private const val EXTRA_PATH = "path"
         private const val EXTRA_ARGS = "args"
+        private const val EXTRA_NOTIFY_ON_FINISH = "notifyOnFinish"
+
+        /** 与 App 端约定的通知点击跳转参数：MainActivity 读取后导航到对应路由 */
+        private const val EXTRA_OPEN_ROUTE = "open_route"
+
+        private fun generateRunId(): String =
+            SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date()) +
+                "_" + UUID.randomUUID().toString().take(8)
+
+        private fun buildRunIntent(
+            context: Context,
+            runId: String,
+            lang: ScriptLang,
+            scriptFile: File,
+            args: List<String>,
+            notifyOnFinish: Boolean
+        ): Intent = Intent(context, ScriptRunnerService::class.java)
+            .setAction(ACTION_RUN)
+            .putExtra(EXTRA_RUN_ID, runId)
+            .putExtra(EXTRA_LANG, lang.name)
+            .putExtra(EXTRA_PATH, scriptFile.absolutePath)
+            .putExtra(EXTRA_ARGS, args.joinToString("\n"))
+            .putExtra(EXTRA_NOTIFY_ON_FINISH, notifyOnFinish)
 
         /** 启动脚本运行，返回 runId；UI 用它订阅 [ScriptRunBus] 与查找日志文件 */
-        fun start(context: Context, lang: ScriptLang, scriptFile: File, args: List<String> = emptyList()): String {
-            // 时间前缀格式（yyyyMMdd_HHmmss_uuid8）：运行记录列表可直接按文件名排序与展示
-            val runId = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date()) +
-                "_" + UUID.randomUUID().toString().take(8)
-            val intent = Intent(context, ScriptRunnerService::class.java)
-                .setAction(ACTION_RUN)
-                .putExtra(EXTRA_RUN_ID, runId)
-                .putExtra(EXTRA_LANG, lang.name)
-                .putExtra(EXTRA_PATH, scriptFile.absolutePath)
-                .putExtra(EXTRA_ARGS, args.joinToString("\n"))
+        fun start(
+            context: Context,
+            lang: ScriptLang,
+            scriptFile: File,
+            args: List<String> = emptyList(),
+            notifyOnFinish: Boolean = false
+        ): String {
+            val runId = generateRunId()
+            val intent = buildRunIntent(context, runId, lang, scriptFile, args, notifyOnFinish)
             context.startForegroundService(intent)
             return runId
         }

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -80,6 +81,9 @@ enum class TaskSortType(val label: String) {
     STATUS("运行状态")
 }
 
+/** 任务列表首批渲染数量，滚动接近底部时再递增，避免大数据量首帧构建全部卡片 */
+private const val TASK_PAGE_SIZE = 50
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun TasksScreen(
@@ -96,6 +100,9 @@ fun TasksScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val baseTasks = previewTasks ?: uiState.tasks
+    val previewMode = previewTasks != null
+    val taskListState = rememberLazyListState()
+    var visibleCount by remember { mutableStateOf(TASK_PAGE_SIZE) }
 
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableStateOf("all") }
@@ -165,6 +172,22 @@ fun TasksScreen(
 
     val selectedTasks = remember(baseTasks) { baseTasks.filter { it.selected } }
     val allSelected = remember(filteredTasks, selectedTasks) { filteredTasks.isNotEmpty() && filteredTasks.all { it.selected } }
+
+    // 筛选/排序变化时回到第一批与列表顶部，避免沿用上一次的展开数量和滚动位置
+    LaunchedEffect(searchQuery, selectedFilter, sortType) {
+        visibleCount = TASK_PAGE_SIZE
+        taskListState.scrollToItem(0)
+    }
+
+    // 滚动接近底部时自动追加，已加载的数据全在内存，递增不会触发网络请求
+    LaunchedEffect(filteredTasks.size, taskListState) {
+        snapshotFlow { taskListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+            .collect { lastVisible ->
+                if (visibleCount < filteredTasks.size && lastVisible >= visibleCount - 6) {
+                    visibleCount = (visibleCount + TASK_PAGE_SIZE).coerceAtMost(filteredTasks.size)
+                }
+            }
+    }
 
     Column(
         modifier = Modifier
@@ -403,8 +426,8 @@ fun TasksScreen(
         // 4. 任务卡片列表 (支持下拉刷新)
         Box(modifier = Modifier.weight(1f)) {
             PullToRefreshBox(
-                isRefreshing = uiState.isLoading,
-                onRefresh = { viewModel.refreshTasks() },
+                isRefreshing = if (previewMode) false else uiState.isLoading,
+                onRefresh = { if (!previewMode) viewModel.refreshTasks() },
                 modifier = Modifier.fillMaxSize()
             ) {
                 if (filteredTasks.isEmpty()) {
@@ -429,8 +452,14 @@ fun TasksScreen(
                     val showSections = remember(pinnedTasks, normalTasks, selectedFilter) {
                         selectedFilter == "all" && pinnedTasks.isNotEmpty() && normalTasks.isNotEmpty()
                     }
+                    // 分批渲染：首屏只构建 visibleCount 张卡片，其余滚动时追加
+                    val visiblePinned = remember(pinnedTasks, visibleCount) { pinnedTasks.take(visibleCount) }
+                    val normalBudget = (visibleCount - visiblePinned.size).coerceAtLeast(0)
+                    val visibleNormal = remember(normalTasks, normalBudget) { normalTasks.take(normalBudget) }
+                    val visibleTasks = remember(filteredTasks, visibleCount) { filteredTasks.take(visibleCount) }
 
                     LazyColumn(
+                        state = taskListState,
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         contentPadding = PaddingValues(bottom = 16.dp)
@@ -458,7 +487,7 @@ fun TasksScreen(
                                     )
                                 }
                             }
-                            items(pinnedTasks, key = { it.id }) { task ->
+                            items(visiblePinned, key = { it.id }) { task ->
                                 val scriptSize = remember(task.command, scriptSizeMap) {
                                     findScriptSizeForCommand(task.command, scriptSizeMap)
                                 }
@@ -466,7 +495,8 @@ fun TasksScreen(
                                     modifier = Modifier.animateItem(),
                                     task = task,
                                     scriptSize = scriptSize,
-                                    isBatchMode = uiState.isTaskBatchMode,
+                                    isBatchMode = !previewMode && uiState.isTaskBatchMode,
+                                    interactive = !previewMode,
                                     runningAnimConfig = uiState.runningCardAnim,
                                     onSelect = { viewModel.toggleTaskSelection(task.id) },
                                     onClick = { onOpenTaskDetail(task.id) },
@@ -500,7 +530,7 @@ fun TasksScreen(
                                     )
                                 }
                             }
-                            items(normalTasks, key = { it.id }) { task ->
+                            items(visibleNormal, key = { it.id }) { task ->
                                 val scriptSize = remember(task.command, scriptSizeMap) {
                                     findScriptSizeForCommand(task.command, scriptSizeMap)
                                 }
@@ -508,7 +538,8 @@ fun TasksScreen(
                                     modifier = Modifier.animateItem(),
                                     task = task,
                                     scriptSize = scriptSize,
-                                    isBatchMode = uiState.isTaskBatchMode,
+                                    isBatchMode = !previewMode && uiState.isTaskBatchMode,
+                                    interactive = !previewMode,
                                     runningAnimConfig = uiState.runningCardAnim,
                                     onSelect = { viewModel.toggleTaskSelection(task.id) },
                                     onClick = { onOpenTaskDetail(task.id) },
@@ -527,7 +558,7 @@ fun TasksScreen(
                                 )
                             }
                         } else {
-                            items(filteredTasks, key = { it.id }) { task ->
+                            items(visibleTasks, key = { it.id }) { task ->
                                 val scriptSize = remember(task.command, scriptSizeMap) {
                                     findScriptSizeForCommand(task.command, scriptSizeMap)
                                 }
@@ -535,7 +566,8 @@ fun TasksScreen(
                                     modifier = Modifier.animateItem(),
                                     task = task,
                                     scriptSize = scriptSize,
-                                    isBatchMode = uiState.isTaskBatchMode,
+                                    isBatchMode = !previewMode && uiState.isTaskBatchMode,
+                                    interactive = !previewMode,
                                     runningAnimConfig = uiState.runningCardAnim,
                                     onSelect = { viewModel.toggleTaskSelection(task.id) },
                                     onClick = { onOpenTaskDetail(task.id) },
@@ -617,6 +649,8 @@ fun TaskCard(
     task: UnifiedTask,
     scriptSize: String? = null,
     isBatchMode: Boolean = false,
+    /** 引导页预览时关闭滑动/点击，避免误触真实任务操作 */
+    interactive: Boolean = true,
     runningAnimConfig: RunningCardAnimConfig = RunningCardAnimConfig(),
     onSelect: () -> Unit = {},
     onClick: () -> Unit,
@@ -687,7 +721,7 @@ fun TaskCard(
 
     Box(modifier = modifier.fillMaxWidth()) {
         // 右滑呼出的动作层：运行/停止 + 启用/禁用 + 置顶/取消 + 编辑 + 删除（紧凑精简）
-        if (!isBatchMode) {
+        if (!isBatchMode && interactive) {
             Row(
                 modifier = Modifier
                     .matchParentSize()
@@ -761,7 +795,7 @@ fun TaskCard(
                 .fillMaxWidth()
                 // 卡片本体必须不透明：半透明会让底下的右滑动作层透出来（禁用态曾因此"未滑先露按钮"）
                 .then(
-                    if (!isBatchMode) Modifier
+                    if (!isBatchMode && interactive) Modifier
                         .offset { IntOffset(swipeState.requireOffset().roundToInt(), 0) }
                         .anchoredDraggable(swipeState, Orientation.Horizontal)
                     else Modifier
@@ -775,14 +809,18 @@ fun TaskCard(
                         )
                     } else Modifier
                 )
-                .debouncedClickable(debounceMs = 400L) {
-                    when {
-                        !isBatchMode && (swipeState.currentValue != TaskSwipeValue.Closed || swipeState.targetValue != TaskSwipeValue.Closed) ->
-                            scope.launch { swipeState.animateTo(TaskSwipeValue.Closed) }
-                        isBatchMode -> onSelect()
-                        else -> onClick()
-                    }
-                },
+                .then(
+                    if (interactive) {
+                        Modifier.debouncedClickable(debounceMs = 400L) {
+                            when {
+                                !isBatchMode && (swipeState.currentValue != TaskSwipeValue.Closed || swipeState.targetValue != TaskSwipeValue.Closed) ->
+                                    scope.launch { swipeState.animateTo(TaskSwipeValue.Closed) }
+                                isBatchMode -> onSelect()
+                                else -> onClick()
+                            }
+                        }
+                    } else Modifier
+                ),
             shape = RoundedCornerShape(10.dp),
             colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface)
         ) {

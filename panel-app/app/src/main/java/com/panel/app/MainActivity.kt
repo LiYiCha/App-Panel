@@ -1,16 +1,23 @@
 package com.panel.app
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -22,6 +29,7 @@ import androidx.navigation.NavOptionsBuilder
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.panel.app.data.model.PanelType
@@ -31,12 +39,18 @@ import com.panel.app.ui.theme.PanelAppTheme
 import com.panel.app.ui.viewmodel.MainUiState
 import com.panel.app.ui.viewmodel.MainViewModel
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import javax.inject.Inject
+
+/** 通知点击携带的路由参数，与 ScriptRunnerService 中的同名常量保持一致 */
+private const val EXTRA_OPEN_ROUTE = "open_route"
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private val pendingOpenRoute = mutableStateOf<String?>(null)
 
     @Inject
     lateinit var localScriptFeature: LocalScriptFeature
@@ -44,6 +58,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        pendingOpenRoute.value = intent?.getStringExtra(EXTRA_OPEN_ROUTE)
         setContent {
             val uiState by viewModel.uiState.collectAsState()
             PanelAppTheme(darkTheme = uiState.isDarkTheme) {
@@ -51,10 +66,21 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    AppNavHost(viewModel = viewModel, uiState = uiState, localScriptFeature = localScriptFeature)
+                    AppNavHost(
+                        viewModel = viewModel,
+                        uiState = uiState,
+                        localScriptFeature = localScriptFeature,
+                        pendingOpenRoute = pendingOpenRoute
+                    )
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pendingOpenRoute.value = intent.getStringExtra(EXTRA_OPEN_ROUTE)
     }
 }
 
@@ -81,7 +107,12 @@ fun NavController.safeNavigate(route: String, builder: (NavOptionsBuilder.() -> 
 }
 
 @Composable
-private fun AppNavHost(viewModel: MainViewModel, uiState: MainUiState, localScriptFeature: LocalScriptFeature) {
+private fun AppNavHost(
+    viewModel: MainViewModel,
+    uiState: MainUiState,
+    localScriptFeature: LocalScriptFeature,
+    pendingOpenRoute: MutableState<String?>
+) {
     val navController = rememberNavController()
     val appContext = LocalContext.current
 
@@ -94,6 +125,18 @@ private fun AppNavHost(viewModel: MainViewModel, uiState: MainUiState, localScri
             // 首次启动先走引导页，已看过（或重看后退出）直接进登录页
             val guideRoute = if (GuidePrefs.isCompleted(appContext)) "login" else "guide"
             navController.safeNavigate(guideRoute) { popUpTo(0) { inclusive = true } }
+        }
+    }
+
+    // 定时脚本结果通知点击：等启动跳转完成后导航到对应运行控制台
+    LaunchedEffect(pendingOpenRoute.value, uiState.isDatabaseReady) {
+        if (!uiState.isDatabaseReady) return@LaunchedEffect
+        val route = pendingOpenRoute.value ?: return@LaunchedEffect
+        pendingOpenRoute.value = null
+        delay(400)
+        // 使用直接导航：safeNavigate 有 350ms 防连点节流，会把启动阶段的跳转静默吞掉
+        runCatching {
+            navController.navigate(route) { launchSingleTop = true }
         }
     }
 
@@ -122,6 +165,29 @@ private fun AppNavHost(viewModel: MainViewModel, uiState: MainUiState, localScri
         }
     }
 
+    val snackbarHostState = remember { SnackbarHostState() }
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val isMainRoute = backStackEntry?.destination?.route == "main_flow"
+
+    // 全局提示队列：状态里的消息先入队并立即清空，由独立协程逐条展示，
+    // 避免上一条 Snackbar 未结束时被新消息取消。
+    val messageQueue = remember { Channel<String>(Channel.UNLIMITED) }
+    LaunchedEffect(uiState.toastMessage) {
+        val message = uiState.toastMessage ?: return@LaunchedEffect
+        messageQueue.trySend(message)
+        viewModel.clearToast(message)
+    }
+    LaunchedEffect(Unit) {
+        for (message in messageQueue) {
+            snackbarHostState.showSnackbar(
+                message = message,
+                withDismissAction = true,
+                duration = SnackbarDuration.Short
+            )
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
     NavHost(
         navController = navController,
         startDestination = "main_flow",
@@ -407,6 +473,8 @@ private fun AppNavHost(viewModel: MainViewModel, uiState: MainUiState, localScri
                 scriptName = scriptName,
                 initialContent = scriptContent,
                 loadError = loadError,
+                isLoading = uiStateValue.value.scriptViewerLoadingPath == scriptName,
+                isSaving = uiStateValue.value.savingScriptPath == scriptName,
                 onRetry = {
                     viewModel.readScript(scriptName) { content -> scriptContent = content }
                 },
@@ -455,5 +523,16 @@ private fun AppNavHost(viewModel: MainViewModel, uiState: MainUiState, localScri
         composable("subscriptions") {
             SubscriptionsScreen(viewModel = viewModel, onBack = { safePopBack() })
         }
+    }
+
+    SnackbarHost(
+        hostState = snackbarHostState,
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .navigationBarsPadding()
+            .padding(bottom = if (isMainRoute) 84.dp else 8.dp)
+    )
     }
 }
