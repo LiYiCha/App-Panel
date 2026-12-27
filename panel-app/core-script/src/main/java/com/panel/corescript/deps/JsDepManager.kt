@@ -5,7 +5,10 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import android.util.Base64
 import java.io.File
+import java.util.UUID
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 
@@ -39,6 +42,9 @@ class JsDepManager(
     private val mirrorProvider: () -> String = { DEFAULT_REGISTRY },
     private val client: OkHttpClient = defaultClient()
 ) {
+    private val maxTarballBytes = 50L * 1024 * 1024
+    private val maxExtractedBytes = 200L * 1024 * 1024
+    private val maxTarEntries = 20_000
 
     init {
         depsDir.mkdirs()
@@ -82,20 +88,25 @@ class JsDepManager(
      * 卸载顶层包时自动清理不再被其他顶层包引用的传递依赖。
      * [onProgress] 回调阶段性文本。
      */
-    suspend fun install(name: String, onProgress: (String) -> Unit = {}): Result<JsDepInfo> =
+    suspend fun install(name: String, refreshLock: Boolean = false, onProgress: (String) -> Unit = {}): Result<JsDepInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val pkg = name.trim()
                 require(pkg.isNotEmpty() && !pkg.contains(Regex("\\s"))) { "包名不合法" }
                 val tree = mutableMapOf<String, String>() // pkg -> dirName（含顶层自身）
-                val rootInfo = installRecursive(pkg, onProgress, tree)
+                val resolvedMeta = mutableMapOf<String, LatestMeta>()
+                val rootInfo = installRecursive(pkg, onProgress, tree, resolvedMeta, refreshLock)
                 rootInfo ?: throw IllegalStateException("安装失败：$pkg")
-                // 记录清单：顶层包 + 其依赖树
                 val manifest = readManifest()
                 val deps = tree.values.filter { it != rootInfo.dirName }
                 val newTop = (manifest.top + rootInfo.dirName).distinct()
                 val newDeps = manifest.deps + (rootInfo.dirName to deps)
-                writeManifest(newTop, newDeps)
+                check(writeManifest(newTop, newDeps)) { "依赖清单写入失败" }
+                if (refreshLock || readLockedMeta(pkg) == null) {
+                    // Lock the exact registry metadata used to install this version. Re-querying
+                    // "latest" here can race a publish and pair version A with tarball B.
+                    writeLockEntry(pkg, rootInfo.version, rootInfo.dirName, resolvedMeta[pkg])
+                }
                 rootInfo
             }
         }
@@ -115,17 +126,24 @@ class JsDepManager(
                 val otherTop = manifest.top - dirName
                 val protected = otherTop.toSet() + otherTop.flatMap { manifest.deps[it] ?: emptyList() }
                 val orphans = (myDeps - protected).filter { File(depsDir, it).isDirectory }
-                dir.deleteRecursively()
-                orphans.forEach { File(depsDir, it).deleteRecursively() }
-                writeManifest(
+                check(dir.deleteRecursively()) { "依赖删除失败：$dirName" }
+                orphans.forEach { orphan ->
+                    check(File(depsDir, orphan).deleteRecursively()) { "传递依赖删除失败：$orphan" }
+                }
+                check(writeManifest(
                     top = otherTop,
                     deps = manifest.deps - dirName - orphans.toSet()
-                )
+                )) { "依赖清单写入失败" }
             } else {
-                dir.deleteRecursively()
+                check(dir.deleteRecursively()) { "依赖删除失败：$dirName" }
             }
+            pruneLockEntries()
             Unit
         }
+    }
+
+    private fun pruneLockEntries() {
+        repairLock()
     }
 
     // ---------- 顶层包清单（对标青龙的依赖列表语义：只记录用户主动安装的包） ----------
@@ -133,6 +151,46 @@ class JsDepManager(
     private data class Manifest(val top: List<String>, val deps: Map<String, List<String>>)
 
     private fun manifestFile() = File(depsDir, MANIFEST_FILE)
+    private fun lockFile() = File(depsDir, "_lock.json")
+
+    private fun writeLockEntry(pkg: String, version: String, dirName: String, meta: LatestMeta?) {
+        val root = runCatching { if (lockFile().isFile) JSONObject(lockFile().readText()) else JSONObject() }
+            .getOrDefault(JSONObject())
+        val packages = root.optJSONObject("packages") ?: JSONObject().also { root.put("packages", it) }
+        packages.put(pkg, JSONObject().apply {
+            put("version", version)
+            put("dirName", dirName)
+            meta?.let { put("tarball", it.tarballUrl); it.integrity?.let { digest -> put("integrity", digest) } }
+        })
+        atomicWrite(lockFile(), root.toString(2))
+    }
+
+    private fun atomicWrite(file: File, text: String) {
+        val tmp = File(depsDir, "${file.name}.tmp")
+        tmp.writeText(text)
+        require(tmp.renameTo(file) || file.delete() && tmp.renameTo(file)) { "文件写入失败：${file.name}" }
+    }
+
+    /** Remove malformed or stale entries; a later install resolves the package again. */
+    fun repairLock(): Result<Unit> = runCatching {
+        val file = lockFile()
+        if (!file.exists()) return@runCatching Unit
+        val parsed = runCatching { JSONObject(file.readText()).optJSONObject("packages") }.getOrNull()
+        if (parsed == null) {
+            if (!file.delete()) throw IllegalStateException("无法删除损坏的依赖锁文件")
+            return@runCatching Unit
+        }
+        val keys = parsed.keys().asSequence().toList()
+        keys.filter { key ->
+            val item = parsed.optJSONObject(key)
+            val version = item?.optString("version", "").orEmpty()
+            val dirName = item?.optString("dirName", "").orEmpty()
+            val expectedDirName = runCatching { dirNameOf(key, version) }.getOrNull()
+            version.isBlank() || expectedDirName == null || dirName != expectedDirName ||
+                !File(depsDir, dirName).isDirectory
+        }.forEach(parsed::remove)
+        atomicWrite(file, JSONObject().put("packages", parsed).toString(2))
+    }
 
     private fun readManifest(): Manifest {
         val f = manifestFile()
@@ -154,27 +212,30 @@ class JsDepManager(
         }.getOrDefault(Manifest(emptyList(), emptyMap()))
     }
 
-    private fun writeManifest(top: List<String>, deps: Map<String, List<String>>) {
-        runCatching {
+    private fun writeManifest(top: List<String>, deps: Map<String, List<String>>): Boolean = runCatching {
             val root = JSONObject()
             root.put("top", org.json.JSONArray(top))
             val depsObj = JSONObject()
             deps.forEach { (k, v) -> depsObj.put(k, org.json.JSONArray(v)) }
             root.put("deps", depsObj)
-            manifestFile().writeText(root.toString(2))
-        }
-    }
+            val tmp = File(depsDir, "${MANIFEST_FILE}.tmp")
+            tmp.writeText(root.toString(2))
+            require(tmp.renameTo(manifestFile()) || manifestFile().delete() && tmp.renameTo(manifestFile()))
+        }.isSuccess
 
     // ---------- 递归安装 ----------
 
     private fun installRecursive(
         pkg: String,
         onProgress: (String) -> Unit,
-        tree: MutableMap<String, String> // pkg -> dirName，安装结束后供清单记录
+        tree: MutableMap<String, String>, // pkg -> dirName，安装结束后供清单记录
+        resolvedMeta: MutableMap<String, LatestMeta>,
+        refreshLock: Boolean
     ): JsDepInfo? {
         onProgress("查询 registry：$pkg")
-        val meta = queryLatest(pkg)
+        val meta = queryLatest(pkg, refreshLock)
             ?: throw IllegalArgumentException("registry 上找不到 $pkg（或为原生扩展包）")
+        resolvedMeta[pkg] = meta
 
         val dirName = dirNameOf(pkg, meta.version)
         // 循环依赖/重复包：已出现在树中则跳过
@@ -187,12 +248,19 @@ class JsDepManager(
 
         onProgress("下载 $pkg@${meta.version}…")
         val tempFile = File.createTempFile("jsdep_", ".tgz", depsDir)
+        val staging = File(depsDir, "$dirName.installing-${UUID.randomUUID()}")
         try {
-            downloadWithFallback(meta.tarballUrl, tempFile, onProgress)
+            downloadWithFallback(meta.tarballUrl, tempFile, meta.integrity, onProgress)
             onProgress("解压 $pkg…")
-            extractTarGz(tempFile, target)
+            extractTarGz(tempFile, staging)
+            val stagedPackageJson = File(staging, PACKAGE_ENTRY)
+            if (!stagedPackageJson.isFile) throw IllegalStateException("$pkg 压缩包内缺少 package.json")
+            JSONObject(stagedPackageJson.readText())
+            if (target.exists()) check(target.deleteRecursively()) { "无法替换旧依赖：$dirName" }
+            check(staging.renameTo(target)) { "无法提交依赖安装：$dirName" }
         } finally {
             tempFile.delete()
+            if (staging.exists()) staging.deleteRecursively()
         }
 
         val pkgJsonFile = File(target, PACKAGE_ENTRY)
@@ -205,25 +273,39 @@ class JsDepManager(
             val names = (0 until deps.length()).map { deps.names().getString(it) }
             onProgress("$pkg 有 ${names.size} 个依赖")
             for (child in names) {
-                installRecursive(child, onProgress, tree)
+                installRecursive(child, onProgress, tree, resolvedMeta, refreshLock)
             }
         }
 
         return JsDepInfo(pkg, meta.version, dirName, target.walkTopDown().filter { it.isFile }.sumOf { it.length() })
     }
 
-    private data class LatestMeta(val version: String, val tarballUrl: String)
+    private data class LatestMeta(val version: String, val tarballUrl: String, val integrity: String? = null)
 
-    private fun queryLatest(pkg: String): LatestMeta? {
+    private fun queryLatest(pkg: String, refreshLock: Boolean = false): LatestMeta? {
+        if (!refreshLock) readLockedMeta(pkg)?.let { locked ->
+            if (File(depsDir, dirNameOf(pkg, locked.version)).isDirectory) return locked
+        }
         val path = "/${java.net.URLEncoder.encode(pkg, "UTF-8").replace("+", "%2F")}"
         // 镜像 registry 优先，查询失败回退官方源
-        val registries = listOf(mirrorProvider().trimEnd('/'), DEFAULT_REGISTRY).distinct()
+        val registries = listOfNotNull(
+            runCatching { mirrorProvider().trimEnd('/') }.getOrNull(), DEFAULT_REGISTRY
+        ).distinct()
         for (registry in registries) {
             val meta = runCatching { queryFrom("$registry$path") }.getOrNull() ?: continue
             return meta
         }
         return null
     }
+
+    private fun readLockedMeta(pkg: String): LatestMeta? = runCatching {
+        val item = JSONObject(lockFile().readText()).optJSONObject("packages")?.optJSONObject(pkg) ?: return null
+        val version = item.optString("version").takeIf { it.isNotBlank() } ?: return null
+        val dirName = item.optString("dirName").takeIf { it == dirNameOf(pkg, version) } ?: return null
+        if (!File(depsDir, dirName).isDirectory) return null
+        val tarball = item.optString("tarball").takeIf { it.isNotBlank() } ?: return null
+        LatestMeta(version, tarball, item.optString("integrity").takeIf { it.isNotBlank() })
+    }.getOrNull()
 
     private fun queryFrom(url: String): LatestMeta? {
         val json = client.newCall(Request.Builder().url(url).build()).execute().use { resp ->
@@ -233,15 +315,18 @@ class JsDepManager(
         val root = JSONObject(json)
         val version = root.optJSONObject("dist-tags")?.optString("latest") ?: return null
         val verMeta = root.optJSONObject("versions")?.optJSONObject(version) ?: return null
-        val tarball = verMeta.optJSONObject("dist")?.optString("tarball") ?: return null
-        return LatestMeta(version, tarball)
+        val dist = verMeta.optJSONObject("dist") ?: return null
+        val tarball = dist.optString("tarball").takeIf { it.isNotBlank() } ?: return null
+        val integrity = dist.optString("integrity").takeIf { it.isNotBlank() }
+            ?: dist.optString("shasum").takeIf { it.isNotBlank() }?.let { "sha1-$it" }
+        return LatestMeta(version, tarball, integrity)
     }
 
     /**
      * 下载 tarball：将官方 registry 域名替换为所选镜像源优先尝试，
      * 镜像不可用（HTTP 失败/网络异常）时回退原始地址。
      */
-    private fun downloadWithFallback(url: String, target: File, onProgress: (String) -> Unit) {
+    private fun downloadWithFallback(url: String, target: File, expectedIntegrity: String?, onProgress: (String) -> Unit) {
         val candidates = listOf(
             url.replace(DEFAULT_REGISTRY, mirrorProvider().trimEnd('/')),
             url
@@ -250,18 +335,42 @@ class JsDepManager(
         for (candidate in candidates) {
             try {
                 download(candidate, target, onProgress)
+                verifyIntegrity(target, expectedIntegrity)
                 return
             } catch (e: Exception) {
                 last = e
+                target.delete()
             }
         }
         throw IllegalStateException("下载失败（镜像与官方源均不可用）：${last?.message}", last)
+    }
+
+    private fun verifyIntegrity(file: File, expected: String?) {
+        if (expected.isNullOrBlank()) return
+        val parts = expected.split('-', limit = 2)
+        require(parts.size == 2) { "依赖完整性格式无效" }
+        val algorithm = when (parts[0].lowercase()) {
+            "sha512" -> "SHA-512"
+            "sha1" -> "SHA-1"
+            else -> throw IllegalArgumentException("不支持的依赖摘要算法")
+        }
+        val digest = MessageDigest.getInstance(algorithm)
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            var n: Int
+            while (input.read(buffer).also { n = it } >= 0) if (n > 0) digest.update(buffer, 0, n)
+        }
+        val actual = if (parts[0].equals("sha512", true)) {
+            Base64.encodeToString(digest.digest(), Base64.NO_WRAP)
+        } else digest.digest().joinToString("") { "%02x".format(it) }
+        require(actual.equals(parts[1], ignoreCase = true)) { "依赖摘要校验失败" }
     }
 
     private fun download(url: String, target: File, onProgress: (String) -> Unit) {
         client.newCall(Request.Builder().url(url).build()).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("下载失败 HTTP ${resp.code}")
             val total = resp.body?.contentLength() ?: -1L
+            require(total <= 0L || total <= maxTarballBytes) { "npm tarball 超过大小限制" }
             resp.body?.byteStream()?.use { input ->
                 target.outputStream().use { output ->
                     val buf = ByteArray(64 * 1024)
@@ -269,8 +378,9 @@ class JsDepManager(
                     var done = 0L
                     var lastPct = -1
                     while (input.read(buf).also { read = it } != -1) {
-                        output.write(buf, 0, read)
                         done += read
+                        require(done <= maxTarballBytes) { "npm tarball 超过大小限制" }
+                        output.write(buf, 0, read)
                         if (total > 0) {
                             val pct = (done * 100 / total).toInt()
                             if (pct != lastPct) {
@@ -288,7 +398,9 @@ class JsDepManager(
 
     private fun extractTarGz(tgz: File, targetDir: File) {
         targetDir.mkdirs()
-        val canonicalBase = targetDir.canonicalPath
+        val canonicalBase = targetDir.canonicalFile.toPath()
+        var extractedBytes = 0L
+        var extractedEntries = 0
         var pendingName: String? = null
         GZIPInputStream(tgz.inputStream().buffered()).use { gzip ->
             while (true) {
@@ -305,6 +417,9 @@ class JsDepManager(
                 var name = readString(header, 0, 100)
                 val size = readOctal(header, 124, 12)
                 val type = header[156].toInt().toChar()
+                require(size >= 0 && (type !in setOf('L', 'x', 'g') || size <= MAX_TAR_METADATA_BYTES)) {
+                    "tar 元数据条目过大"
+                }
                 if (readString(header, 257, 6) == "ustar") {
                     val prefix = readString(header, 345, 155)
                     if (prefix.isNotEmpty()) name = "$prefix/$name"
@@ -332,23 +447,35 @@ class JsDepManager(
                         continue
                     }
                     '0', '\u0000' -> {
+                        extractedEntries++
+                        require(extractedEntries <= maxTarEntries) { "npm 包文件数量超过限制" }
+                        extractedBytes += size
+                        require(extractedBytes <= maxExtractedBytes) { "npm 包解压内容超过限制" }
                         val rel = stripPackagePrefix(name)
+                        require(isSafeArchivePath(rel)) { "tarball 内路径不合法：$name" }
                         val out = File(targetDir, rel)
-                        if (!out.canonicalPath.startsWith(canonicalBase)) {
+                        if (!out.canonicalFile.toPath().startsWith(canonicalBase)) {
                             throw SecurityException("tarball 内路径越界：$name")
                         }
                         out.parentFile?.mkdirs()
                         out.outputStream().use { copyN(gzip, it, size) }
                     }
                     '5' -> {
+                        extractedEntries++
+                        require(extractedEntries <= maxTarEntries) { "npm 包文件数量超过限制" }
                         val rel = stripPackagePrefix(name)
+                        require(isSafeArchivePath(rel)) { "tarball 内路径不合法：$name" }
                         val out = File(targetDir, rel)
-                        if (!out.canonicalPath.startsWith(canonicalBase)) {
+                        if (!out.canonicalFile.toPath().startsWith(canonicalBase)) {
                             throw SecurityException("tarball 内路径越界：$name")
                         }
                         out.mkdirs()
                     }
-                    else -> copyN(gzip, discardStream(), size)
+                    else -> {
+                        extractedBytes += size
+                        require(extractedBytes <= maxExtractedBytes) { "npm 包解压内容超过限制" }
+                        copyN(gzip, discardStream(), size)
+                    }
                 }
                 // 普通条目内容按 512 字节对齐，跳过尾部 padding
                 skipPadding(gzip, size)
@@ -371,6 +498,7 @@ class JsDepManager(
         else name.substringAfter("package/", name)
 
     private fun readContent(input: java.io.InputStream, size: Long): ByteArray {
+        require(size in 0..MAX_TAR_METADATA_BYTES) { "tar 元数据条目过大" }
         val bytes = ByteArray(size.toInt())
         var off = 0
         while (off < size) {
@@ -380,6 +508,10 @@ class JsDepManager(
         }
         return bytes
     }
+
+    private fun isSafeArchivePath(path: String): Boolean =
+        path.isNotBlank() && !path.startsWith('/') &&
+            path.split('/').none { it.isBlank() || it == "." || it == ".." }
 
     private fun copyN(input: java.io.InputStream, output: java.io.OutputStream, size: Long) {
         var remaining = size
@@ -425,6 +557,7 @@ class JsDepManager(
 
     companion object {
         private const val BLOCK = 512
+        private const val MAX_TAR_METADATA_BYTES = 1024L * 1024
 
         /** 解包后包内容所在文件 */
         const val PACKAGE_ENTRY = "package.json"

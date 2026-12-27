@@ -9,8 +9,9 @@ import com.panel.app.data.security.CredentialCipher
 import com.panel.app.util.PanelUrl
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -21,20 +22,24 @@ class PanelRepository @Inject constructor(
 ) {
     private val db = AppDatabase.getDatabase(context)
     private val dao = db.panelDao()
+    private val credentialMutex = Mutex()
 
-    /** 对外统一发射解密后的面板；数据库里 password/token 始终是密文 */
-    val panelsFlow: Flow<List<PanelInstance>> = dao.getAllPanels().map { list ->
-        list.map(::decryptRow)
-    }
+    /** 对外发射可解密的面板；解密失败时清空敏感字段但保留数据库原行供恢复。 */
+    val panelsFlow: Flow<List<PanelInstance>> = dao.getAllPanels().map { list -> list.map(::decryptRow) }
 
-    suspend fun savePanel(panel: PanelInstance) {
+    suspend fun savePanel(panel: PanelInstance): Unit = credentialMutex.withLock {
         dao.insertPanel(encryptRow(panel))
     }
 
-    private fun decryptRow(panel: PanelInstance) = panel.copy(
-        password = CredentialCipher.decrypt(panel.password),
-        token = CredentialCipher.decrypt(panel.token)
-    )
+    private fun decryptRow(panel: PanelInstance) = try {
+        panel.copy(
+            password = CredentialCipher.decrypt(panel.password),
+            token = CredentialCipher.decrypt(panel.token)
+        )
+    } catch (_: Exception) {
+        // Preserve the row for recovery, but never hand ciphertext to the network layer.
+        panel.copy(password = null, token = null)
+    }
 
     private fun encryptRow(panel: PanelInstance) = panel.copy(
         password = CredentialCipher.encrypt(panel.password),
@@ -48,12 +53,17 @@ class PanelRepository @Inject constructor(
     suspend fun migrateCredentialsOnce() {
         val flagPrefs = context.getSharedPreferences("panel_repo", Context.MODE_PRIVATE)
         if (flagPrefs.getBoolean("cred_v1", false)) return
-        runCatching {
-            dao.getAllPanels().first()
-                .filter { !CredentialCipher.isEncrypted(it.password) || !CredentialCipher.isEncrypted(it.token) }
-                .forEach { dao.insertPanel(encryptRow(it)) }
+        credentialMutex.withLock {
+            val allRows = dao.getAllPanelsOnce()
+            require(allRows.none { row ->
+                listOf(row.password, row.token).any { value ->
+                    CredentialCipher.isCiphertext(value) && runCatching { CredentialCipher.decrypt(value) }.isFailure
+                }
+            }) { "部分凭据无法解密；为保护数据已停止迁移" }
+            val rows = allRows.map(::encryptRow)
+            dao.replaceAllTransactional(rows)
+            flagPrefs.edit().putBoolean("cred_v1", true).apply()
         }
-        flagPrefs.edit().putBoolean("cred_v1", true).apply()
     }
 
     suspend fun deletePanel(id: String) {

@@ -1,6 +1,7 @@
 package com.panel.app.ui.screens
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -8,9 +9,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.panel.app.ui.components.VerticalScrollbar
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
@@ -59,6 +63,8 @@ fun DepsTabContent() {
     var showInstallDialog by remember { mutableStateOf<Boolean?>(null) }
     var depName by remember { mutableStateOf("") }
     var installProgress by remember { mutableStateOf<String?>(null) }
+    var refreshLockOnInstall by remember { mutableStateOf(false) }
+    var repairingLocks by remember { mutableStateOf(false) }
     var deletingDep by remember { mutableStateOf<Any?>(null) }
     // 搜索过滤
     var searchQuery by remember { mutableStateOf("") }
@@ -183,11 +189,35 @@ fun DepsTabContent() {
             modifier = Modifier.padding(top = 8.dp)
         )
 
+        val listState = rememberLazyListState()
+        Row(modifier = Modifier.weight(1f)) {
         LazyColumn(
-            modifier = Modifier.weight(1f),
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(vertical = 8.dp)
         ) {
+            item(key = "repair_dependency_locks") {
+                TextButton(
+                    enabled = !repairingLocks,
+                    onClick = {
+                        repairingLocks = true
+                        scope.launch {
+                            LocalScriptKit.repairDependencyLocks()
+                                .onSuccess {
+                                    Toast.makeText(context, "依赖锁已检查/修复", Toast.LENGTH_SHORT).show()
+                                    refresh()
+                                }
+                                .onFailure {
+                                    Toast.makeText(context, it.message ?: "依赖锁修复失败", Toast.LENGTH_LONG).show()
+                                }
+                            repairingLocks = false
+                        }
+                    }
+                ) { Text(if (repairingLocks) "修复中…" else "修复依赖锁") }
+            }
             // ==================== 下载源（统一镜像行，位于两组分组卡上方） ====================
             item(key = "mirror_card") {
                 Surface(
@@ -283,6 +313,13 @@ fun DepsTabContent() {
                 }
             }
         }
+        VerticalScrollbar(
+            state = listState,
+            modifier = Modifier
+                .fillMaxHeight()
+                .padding(vertical = 4.dp)
+        )
+        }
     }
 
     // 安装对话框（Python / JS 共用壳，按目标调用对应管理器）
@@ -313,6 +350,14 @@ fun DepsTabContent() {
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("刷新锁定版本（重新查询最新版本）", fontSize = 11.sp)
+                        Switch(checked = refreshLockOnInstall, onCheckedChange = { refreshLockOnInstall = it })
+                    }
                     installProgress?.let {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
@@ -330,10 +375,10 @@ fun DepsTabContent() {
                         installProgress = "开始安装…"
                         scope.launch {
                             val result = if (isJs) {
-                                LocalScriptKit.jsDeps.install(target) { p -> installProgress = p }
+                                LocalScriptKit.jsDeps.install(target, refreshLockOnInstall) { p -> installProgress = p }
                                     .map { it.name to it.version }
                             } else {
-                                LocalScriptKit.pyDeps.install(target) { p -> installProgress = p }
+                                LocalScriptKit.pyDeps.install(target, refreshLockOnInstall) { p -> installProgress = p }
                                     .map { it.name to it.version }
                             }
                             result.onSuccess { (name, version) ->
@@ -775,6 +820,50 @@ private fun AddMirrorSourceDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         }
     )
+}
+
+/**
+ * 依赖管理独立页：设置 → 依赖管理进入，与远程面板的依赖管理入口对齐。
+ * 页面壳只提供标题栏，内容复用 DepsTabContent。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LocalDepsScreen(onBack: () -> Unit) {
+    BackHandler { onBack() }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                    actionIconContentColor = MaterialTheme.colorScheme.onSurface
+                ),
+                title = {
+                    Column {
+                        Text("依赖管理", fontSize = 15.sp, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Python / JS 运行时依赖",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "返回",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        Column(modifier = Modifier.padding(padding)) {
+            DepsTabContent()
+        }
+    }
 }
 
 private fun formatSize(bytes: Long): String = when {

@@ -1,7 +1,5 @@
 package com.panel.app.ui.screens
 
-import android.net.Uri
-import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,8 +21,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.panel.app.data.io.TextFileImporter
 import com.panel.app.ui.viewmodel.MainViewModel
 import com.panel.app.util.CronExpressionDescriber
+import kotlinx.coroutines.launch
+
+/** 新建脚本页单文件导入上限 */
+private const val MAX_CREATE_IMPORT_BYTES = 10L * 1024 * 1024
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -36,6 +39,7 @@ fun CreateScriptScreen(
     BackHandler { onBack() }
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     var filename by remember { mutableStateOf("") }
     var selectedDir by remember { mutableStateOf("") }
@@ -53,67 +57,60 @@ console.log("Hello from 烛龙!");
     var cronSchedule by remember { mutableStateOf("0 0 * * *") }
     var isSaving by remember { mutableStateOf(false) }
 
-    // 智能任务识别与二进制文件拦截状态
-    var showBinaryErrorDialog by remember { mutableStateOf(false) }
+    // 智能任务识别与导入错误提示状态
+    var importErrorMessage by remember { mutableStateOf<String?>(null) }
     var showSmartTaskDialog by remember { mutableStateOf(false) }
     var smartTaskName by remember { mutableStateOf("") }
     var smartTaskCron by remember { mutableStateOf("0 8 * * *") }
     var smartTaskCmd by remember { mutableStateOf("") }
+    var isReadingFile by remember { mutableStateOf(false) }
 
     val allDirs = remember(existingDirs) {
         listOf("根目录 (/)" to "") + existingDirs.map { "$it/" to it }
     }
 
-    // 本地代码文件选择器 (严禁二进制 apk/zip 等，只导入合法脚本)
+    // 本地代码文件选择器：统一走 TextFileImporter（IO 线程、编码识别、大小与二进制校验）
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            val pickedName = runCatching {
-                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx != -1 && cursor.moveToFirst()) cursor.getString(idx) else null
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            isReadingFile = true
+            val result = TextFileImporter.readFiles(
+                context = context,
+                uris = listOf(uri),
+                allowedExtensions = TextFileImporter.REMOTE_SCRIPT_EXTENSIONS,
+                maxBytes = MAX_CREATE_IMPORT_BYTES
+            )
+            isReadingFile = false
+            result.onSuccess { read ->
+                val picked = read.files.firstOrNull()
+                if (picked == null) {
+                    importErrorMessage = "未读取到有效文本文件"
+                    return@onSuccess
                 }
-            }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast("/")?.substringAfterLast(":") ?: "imported_script.js"
+                val pickedName = picked.fileName
+                filename = pickedName
+                content = picked.content
+                if (taskName.isBlank()) {
+                    taskName = pickedName.substringBeforeLast('.')
+                }
 
-            val ext = pickedName.substringAfterLast('.', "").lowercase()
-            val binaryExts = setOf("apk", "zip", "rar", "7z", "tar", "gz", "dex", "so", "bin", "exe", "png", "jpg", "jpeg", "webp", "gif", "mp4", "mp3", "pdf")
-
-            if (binaryExts.contains(ext)) {
-                showBinaryErrorDialog = true
-                return@rememberLauncherForActivityResult
+                // 智能提取脚本头部元数据 (new Env, cron, command)
+                val (parsedName, parsedCron) = parseScriptComment(picked.content, pickedName)
+                val fullPath = if (selectedDir.isEmpty()) pickedName else "$selectedDir/$pickedName"
+                smartTaskName = parsedName
+                smartTaskCron = parsedCron
+                smartTaskCmd = "task $fullPath"
+                showSmartTaskDialog = true
+                Toast.makeText(
+                    context,
+                    "已识别 ${picked.encoding}，${picked.sizeBytes / 1024} KB",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }.onFailure { e ->
+                importErrorMessage = e.message ?: "读取本地文件失败"
             }
-
-            val readContent = runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-            }.getOrNull()
-
-            if (readContent == null) {
-                Toast.makeText(context, "读取本地文件失败", Toast.LENGTH_SHORT).show()
-                return@rememberLauncherForActivityResult
-            }
-
-            // 导入成功：填入文件名与正文
-            filename = pickedName
-            content = readContent
-            if (taskName.isBlank()) {
-                taskName = pickedName.substringBeforeLast('.')
-            }
-
-            // 智能提取脚本头部元数据 (new Env, cron, command)
-            val (parsedName, parsedCron) = parseScriptComment(readContent, pickedName)
-            val cleanName = pickedName.trim()
-            val fullPath = if (selectedDir.isEmpty()) cleanName else "$selectedDir/$cleanName"
-            val parsedCmd = when {
-                pickedName.endsWith(".py", ignoreCase = true) -> "task $fullPath"
-                pickedName.endsWith(".sh", ignoreCase = true) -> "task $fullPath"
-                else -> "task $fullPath"
-            }
-
-            smartTaskName = parsedName
-            smartTaskCron = parsedCron
-            smartTaskCmd = parsedCmd
-            showSmartTaskDialog = true
         }
     }
 
@@ -371,12 +368,13 @@ console.log("Hello from 烛龙!");
                         Text("脚本源码正文", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                         OutlinedButton(
                             onClick = { filePickerLauncher.launch("*/*") },
+                            enabled = !isReadingFile,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("导入本地代码文件", fontSize = 11.sp)
+                            Text(if (isReadingFile) "读取中..." else "导入本地代码文件", fontSize = 11.sp)
                         }
                     }
 
@@ -393,20 +391,17 @@ console.log("Hello from 烛龙!");
         }
     }
 
-    // 4. 二进制文件 (APK/ZIP) 友好拦截弹窗
-    if (showBinaryErrorDialog) {
+    // 4. 导入失败原因（二进制/超限/编码/类型不支持）
+    importErrorMessage?.let { message ->
         AlertDialog(
-            onDismissRequest = { showBinaryErrorDialog = false },
+            onDismissRequest = { importErrorMessage = null },
             icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(32.dp)) },
-            title = { Text("无法上传", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            title = { Text("无法导入", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
             text = {
-                Text(
-                    "所选为二进制文件（如 APK、ZIP）。青龙与白虎面板是脚本运行容器，仅支持文本代码（.py、.js、.ts、.sh 等）。",
-                    fontSize = 12.sp
-                )
+                Text(message, fontSize = 12.sp)
             },
             confirmButton = {
-                Button(onClick = { showBinaryErrorDialog = false }) {
+                Button(onClick = { importErrorMessage = null }) {
                     Text("我知道了", fontSize = 12.sp)
                 }
             }

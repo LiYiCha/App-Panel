@@ -41,6 +41,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.panel.app.ui.components.ActionButtonSmall
+import com.panel.app.ui.shared.LogLineUi
+import com.panel.app.ui.shared.LogPage
 import com.panel.app.ui.viewmodel.MainViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.catch
@@ -69,8 +71,6 @@ fun LogViewerScreen(
     onBack: () -> Unit,
     taskRunning: Boolean = false
 ) {
-    BackHandler { onBack() }
-
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -305,319 +305,75 @@ fun LogViewerScreen(
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = title,
-                            fontSize = 15.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        if (logPath.isNotBlank() || taskId.isNotBlank()) {
-                            Text(
-                                text = logPath.ifBlank { "Task ID: $taskId" },
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    // 自动滚动到底部开关
-                    ActionButtonSmall(
-                        icon = Icons.Default.VerticalAlignBottom,
-                        label = "滚动",
-                        tint = if (autoScrollToBottom) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        onClick = {
-                            autoScrollToBottom = !autoScrollToBottom
-                            Toast.makeText(context, if (autoScrollToBottom) "已开启自动滚动" else "已关闭自动滚动", Toast.LENGTH_SHORT).show()
-                        }
-                    )
-                    // 搜索 / 关闭搜索
-                    ActionButtonSmall(
-                        icon = if (isSearchOpen) Icons.Default.Close else Icons.Default.Search,
-                        label = if (isSearchOpen) "关闭" else "搜索",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        onClick = {
-                            isSearchOpen = !isSearchOpen
-                            if (!isSearchOpen) searchQuery = ""
-                        }
-                    )
-                    // 实时跟随指示器与刷新按钮
-                    if (taskId.isNotBlank() || logPath.isNotBlank()) {
-                        if (isFollowing && isStreamActive) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.padding(end = 4.dp)
-                            ) {
-                                VerticalDivider(modifier = Modifier.height(16.dp), color = MaterialTheme.colorScheme.primary)
-                                Icon(Icons.Default.PlayArrow, contentDescription = "实时跟随中", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                            }
-                        } else if (!isFollowing) {
-                            // 任务已结束或查看历史日志，显示手动刷新按钮
-                            ActionButtonSmall(
-                                icon = Icons.Default.Refresh,
-                                label = "刷新",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                onClick = { fetchLog() }
-                            )
-                        }
-                    }
-                    if (isExporting) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.padding(end = 8.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = "读取完整日志",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    } else {
-                        Box {
-                            ActionButtonSmall(
-                                icon = Icons.Default.MoreVert,
-                                label = "更多",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                onClick = { showLogMenu = true }
-                            )
-                            DropdownMenu(
-                                expanded = showLogMenu,
-                                onDismissRequest = { showLogMenu = false }
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("下载日志", fontSize = 12.sp) },
-                                    leadingIcon = {
-                                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    },
-                                    enabled = logContent.isNotEmpty(),
-                                    onClick = {
-                                        showLogMenu = false
-                                        downloadLog()
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("分享日志", fontSize = 12.sp) },
-                                    leadingIcon = {
-                                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    },
-                                    enabled = logContent.isNotEmpty(),
-                                    onClick = {
-                                        showLogMenu = false
-                                        shareLog()
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-            )
-        }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .background(MaterialTheme.colorScheme.surface)
-        ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                // 搜索栏移到内容区顶部，彻底解决在 TopAppBar 内部被截断、挤压的问题
-                if (isSearchOpen) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = { Text("搜索日志内容 (支持双指手势缩放字号)...", fontSize = 11.sp) },
-                        singleLine = true,
-                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        trailingIcon = {
-                            if (searchQuery.isNotEmpty()) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(end = 4.dp)
-                                ) {
-                                    val matchCount = remember(searchQuery, lines) {
-                                        lines.count { it.contains(searchQuery, ignoreCase = true) }
-                                    }
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                        shape = RoundedCornerShape(4.dp),
-                                        modifier = Modifier.padding(end = 2.dp)
-                                    ) {
-                                        Text(
-                                            text = "$matchCount 处",
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                    IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(24.dp)) {
-                                        Icon(Icons.Default.Clear, contentDescription = "清除", modifier = Modifier.size(16.dp))
-                                    }
-                                }
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        shape = RoundedCornerShape(8.dp)
-                    )
-                }
-
-                if (isDisplayTruncated) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.tertiaryContainer,
-                        shape = RoundedCornerShape(6.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
+    LogPage(
+        title = title,
+        subtitle = logPath.ifBlank { if (taskId.isNotBlank()) "Task ID: $taskId" else "" },
+        lines = remember(lines) { lines.map { LogLineUi(it) } },
+        onBack = onBack,
+        isLoading = isLoading,
+        isFollowing = autoScrollToBottom,
+        onToggleFollowing = {
+            autoScrollToBottom = !autoScrollToBottom
+            Toast.makeText(
+                context,
+                if (autoScrollToBottom) "已开启自动滚动" else "已关闭自动滚动",
+                Toast.LENGTH_SHORT
+            ).show()
+        },
+        onRefresh = { fetchLog() },
+        truncatedNotice = if (isDisplayTruncated) {
+            "日志超过 1MB，页面仅显示末尾部分；下载/分享会保存完整日志"
+        } else null,
+        topBarActions = {
+            if (taskId.isNotBlank() || logPath.isNotBlank()) {
+                if (isFollowing && isStreamActive) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(end = 4.dp)
                     ) {
-                        Text(
-                            text = "日志超过 1MB，页面仅显示末尾部分；下载/分享会保存完整日志",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        VerticalDivider(
+                            modifier = Modifier.height(16.dp),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Icon(
+                            Icons.Default.PlayArrow,
+                            contentDescription = "实时跟随中",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
-
-                Crossfade(
-                    targetState = when {
-                        isLoading -> 0
-                        lines.isEmpty() -> 1
-                        else -> 2
-                    },
-                    animationSpec = tween(180),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    label = "log_content_crossfade"
-                ) { state ->
-                    when (state) {
-                        0 -> {
-                            Box(
-                                modifier = Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center
-                                ) {
-                                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                                    Spacer(Modifier.height(12.dp))
-                                    Text("正在读取运行日志...", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-                                }
-                            }
-                        }
-                        1 -> {
-                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text("暂无日志输出", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-                            }
-                        }
-                        else -> {
-                            SelectionContainer(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .pointerInput(Unit) {
-                                        detectTransformGestures { _, _, zoom, _ ->
-                                            if (kotlin.math.abs(zoom - 1f) > 0.02f) {
-                                                updateFontSize(fontSizeSp * zoom)
-                                            }
-                                        }
-                                    }
-                            ) {
-                                LazyColumn(
-                                    modifier = Modifier.fillMaxSize(),
-                                    state = listState,
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    itemsIndexed(filteredLines, key = { _, item -> item.first }) { _, (originalIndex, line) ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = 1.dp)
-                                        ) {
-                                            Text(
-                                                text = "${originalIndex + 1}".padStart(4, ' '),
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = maxOf(8f, fontSizeSp - 1f).sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                                                modifier = Modifier.width(36.dp)
-                                            )
-                                            val annotated = if (searchQuery.isNotEmpty() && line.contains(searchQuery, ignoreCase = true)) {
-                                                buildAnnotatedString {
-                                                    val startIdx = line.indexOf(searchQuery, ignoreCase = true)
-                                                    append(line.substring(0, startIdx))
-                                                    pushStyle(SpanStyle(background = MaterialTheme.colorScheme.primaryContainer, color = MaterialTheme.colorScheme.onPrimaryContainer, fontWeight = FontWeight.Bold))
-                                                    append(line.substring(startIdx, startIdx + searchQuery.length))
-                                                    pop()
-                                                    append(line.substring(startIdx + searchQuery.length))
-                                                }
-                                            } else buildAnnotatedString { append(line) }
-                                            Text(
-                                                text = annotated,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = fontSizeSp.sp,
-                                                color = when {
-                                                    line.contains("error", true) || line.contains("failed", true) -> MaterialTheme.colorScheme.error
-                                                    line.contains("success", true) || line.contains("done", true) -> MaterialTheme.colorScheme.primary
-                                                    line.contains("warn", true) -> MaterialTheme.colorScheme.tertiary
-                                                    else -> MaterialTheme.colorScheme.onSurface
-                                                },
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            }
+            if (isExporting) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(end = 8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "读取完整日志",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
-
-            // 快速回顶与到底部悬浮小控制器 (快速滑轮滑动辅助)
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(bottom = 16.dp, end = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                SmallFloatingActionButton(
-                    onClick = { scope.launch { listState.animateScrollToItem(0) } },
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(Icons.Default.KeyboardArrowUp, contentDescription = "回到顶部", modifier = Modifier.size(20.dp))
-                }
-                SmallFloatingActionButton(
-                    onClick = { scope.launch { if (filteredLines.isNotEmpty()) listState.animateScrollToItem(filteredLines.size - 1) } },
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "滚到底部", modifier = Modifier.size(20.dp))
-                }
-            }
-        }
-    }
+        },
+        onCopyAll = { textLines ->
+            clipboardManager.setText(AnnotatedString(textLines.joinToString("\n")))
+            Toast.makeText(context, "已复制 ${textLines.size} 行", Toast.LENGTH_SHORT).show()
+        },
+        onShareAll = { shareLog() },
+        onDownload = { downloadLog() },
+        searchPlaceholder = "搜索日志内容（双指缩放字号）",
+        showLineNumbers = true,
+        emptyText = "暂无日志输出"
+    )
 }
 
 /** 写入系统下载目录（Android 10+ 分区存储，无需存储权限） */

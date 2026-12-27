@@ -18,9 +18,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -53,10 +55,10 @@ class QuickJsEngine : ScriptEngine {
                 val cjsManifest = buildCjsManifest(request.entryFile.parentFile, request.depsDir, request.entryFile)
                 quickJs {
                     defineConsole(request.runId, listener)
-                    defineHttp()
-                    defineHost(cjsManifest)
+                    defineHttp(request.networkPolicy)
+                    defineHost(cjsManifest, request)
                     evaluate<Any?>(
-                        CJS_BOOTSTRAP + "\n" + request.entryFile.readText(),
+                        PROCESS_BOOTSTRAP + "\n" + CJS_BOOTSTRAP + "\n" + request.entryFile.readText(),
                         filename = request.entryFile.name,
                         asModule = true
                     )
@@ -103,42 +105,56 @@ class QuickJsEngine : ScriptEngine {
             listener.onOutput(runId, stream, args.joinToString(" ") { it?.toString() ?: "undefined" })
         }
         define("console") {
-            function("log") { emit(OutputStream.STDOUT)(it) }
-            function("info") { emit(OutputStream.STDOUT)(it) }
-            function("warn") { emit(OutputStream.STDERR)(it) }
-            function("error") { emit(OutputStream.STDERR)(it) }
+            // 必须显式返回 JS 可转换的值：Kotlin Unit 在 JNI 桥里会触发
+            // “Cannot convert java type '[Z' to a js value”，导致脚本在 console.log 处中断
+            function("log") { emit(OutputStream.STDOUT)(it); null }
+            function("info") { emit(OutputStream.STDOUT)(it); null }
+            function("warn") { emit(OutputStream.STDERR)(it); null }
+            function("error") { emit(OutputStream.STDERR)(it); null }
         }
     }
 
     /** 宿主 HTTP 对象：get/post 阻塞调用（脚本线程阻塞等待，与同步脚本语义一致） */
-    private fun QuickJs.defineHttp() {
+    private fun QuickJs.defineHttp(policy: com.panel.corescript.engine.ScriptNetworkPolicy) {
         define("panelHttp") {
             function("get") { args ->
-                httpJson("GET", args.getOrNull(0)?.toString() ?: "", args.getOrNull(1)?.toString(), null)
+                httpJson("GET", args.getOrNull(0)?.toString() ?: "", args.getOrNull(1)?.toString(), null, policy)
             }
             function("post") { args ->
                 httpJson(
                     "POST",
                     args.getOrNull(0)?.toString() ?: "",
                     args.getOrNull(1)?.toString(),
-                    args.getOrNull(2)?.toString()
+                    args.getOrNull(2)?.toString(), policy
                 )
             }
         }
     }
 
-    /** 宿主桥：向 CJS 引导层提供模块清单 */
-    private fun QuickJs.defineHost(manifest: JSONObject) {
+    /** 宿主桥：向 CJS 引导层提供模块清单、环境变量、参数与工作目录 */
+    private fun QuickJs.defineHost(manifest: JSONObject, request: ScriptRunRequest) {
         val json = manifest.toString()
+        val envJson = JSONObject(request.env).toString()
+        val argv = JSONArray().apply {
+            put(request.entryFile.absolutePath)
+            request.args.forEach { put(it) }
+        }.toString()
+        val cwd = request.workDir.absolutePath
         define("panelHost") {
             function("cjsManifest") { json }
+            function("env") { envJson }
+            function("argv") { argv }
+            function("cwd") { cwd }
         }
     }
 
     /** 执行一次 HTTP 请求，结果为 {status, body} JSON 字符串；网络失败返回 {status:0, error} */
-    private fun httpJson(method: String, url: String, headersJson: String?, body: String?): String {
+    private fun httpJson(method: String, url: String, headersJson: String?, body: String?, policy: com.panel.corescript.engine.ScriptNetworkPolicy, redirectsRemaining: Int = 5): String {
         return try {
-            val builder = Request.Builder().url(url)
+            if (!policy.allows(url)) return JSONObject().put("status", 0).put("error", "脚本网络策略拒绝该地址").toString()
+            val parsedUrl = url.toHttpUrlOrNull()
+                ?: return JSONObject().put("status", 0).put("error", "URL 不合法").toString()
+            val builder = Request.Builder().url(parsedUrl)
             if (!headersJson.isNullOrBlank()) {
                 val headers = JSONObject(headersJson)
                 for (name in headers.keys()) builder.header(name, headers.optString(name))
@@ -149,9 +165,29 @@ class QuickJsEngine : ScriptEngine {
                     (body ?: "").toRequestBody("application/json; charset=utf-8".toMediaType())
                 )
             }
-            Http.client.newCall(builder.build()).execute().use { resp ->
+            val response = Http.client.newCall(builder.build()).execute().use { resp ->
+                val location = resp.header("Location")
                 val respBody = resp.body?.string() ?: ""
-                JSONObject().put("status", resp.code).put("body", respBody).toString()
+                JSONObject().put("status", resp.code).put("body", respBody)
+                    .put("url", resp.request.url.toString()).put("location", location ?: "").toString()
+            }
+            val responseJson = JSONObject(response)
+            val location = responseJson.optString("location").takeIf { it.isNotBlank() }
+            if (responseJson.optInt("status") in 300..399 && location != null) {
+                if (redirectsRemaining <= 0) {
+                    JSONObject().put("status", 0).put("error", "重定向次数超过限制").toString()
+                } else {
+                    val redirectUrl = parsedUrl.resolve(location)?.toString()
+                    if (redirectUrl == null || !policy.allows(redirectUrl)) {
+                        JSONObject().put("status", 0).put("error", "重定向目标违反脚本网络策略").toString()
+                    } else {
+                        httpJson(method, redirectUrl, headersJson, body, policy, redirectsRemaining - 1)
+                    }
+                }
+            } else {
+                responseJson.remove("location")
+                responseJson.remove("url")
+                responseJson.toString()
             }
         } catch (e: Exception) {
             JSONObject().put("status", 0).put("error", e.message ?: e.javaClass.simpleName).toString()
@@ -222,6 +258,16 @@ class QuickJsEngine : ScriptEngine {
     }
 
     companion object {
+        /** Node 兼容的 process 全局：env / argv / cwd / platform */
+        private const val PROCESS_BOOTSTRAP = """
+globalThis.process = {
+  env: JSON.parse(globalThis.panelHost.env()),
+  argv: JSON.parse(globalThis.panelHost.argv()),
+  cwd: function () { return globalThis.panelHost.cwd(); },
+  platform: 'android'
+};
+"""
+
         /**
          * CommonJS 引导层：宿主函数 panelHost.cjsManifest() 提供模块清单，
          * 此处实现 require 解析（裸包名 → 包入口；相对路径 → 相对当前文件），
@@ -341,6 +387,8 @@ module.exports = request;
 
         private object Http {
             val client: OkHttpClient = OkHttpClient.Builder()
+                .followRedirects(false)
+                .followSslRedirects(false)
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(60, TimeUnit.SECONDS)
                 .build()

@@ -61,6 +61,9 @@
 -keep class * implements com.google.gson.JsonSerializer
 -keep class * implements com.google.gson.JsonDeserializer
 
+# 调试日志事件模型：按天 JSONL 使用 Gson 反射序列化/反序列化，字段名必须保留
+-keep class com.panel.app.data.logger.** { *; }
+
 # ----------------------------------------------------------------------------
 # 三、Retrofit / OkHttp
 # ----------------------------------------------------------------------------
@@ -110,3 +113,39 @@
 # Zstd-JNI 本地代码与类混淆保护
 -keep class com.github.luben.zstd.** { *; }
 -dontwarn com.github.luben.zstd.**
+
+# ----------------------------------------------------------------------------
+# 六、Sora Editor / TextMate
+# ----------------------------------------------------------------------------
+
+# Sora 的 TextMate 注册表与 tm4e 使用 Gson 反射读取语法和语言配置；
+# R8 混淆/裁剪会破坏其泛型与抽象模型，导致语法注册表为空、无法高亮。
+-keep class io.github.rosemoe.sora.langs.textmate.** { *; }
+-keep class org.eclipse.tm4e.** { *; }
+
+# tm4e 的正则引擎依赖 Joni/JCodings，R8 的类型检查优化会破坏其内部实现
+-keep class org.joni.** { *; }
+-keep class org.jcodings.** { *; }
+-dontwarn org.joni.**
+-dontwarn org.jcodings.**
+
+# ----------------------------------------------------------------------------
+# 七、脚本引擎（Chaquopy Python 通过反射调用 Kotlin 对象）
+# ----------------------------------------------------------------------------
+
+# py_runner.py 里直接调用 listener.onOutput / stop_flag.isStopped /
+# pause_flag.isPaused；方法名被 R8 重命名后，release 包运行 Python 会抛
+# AttributeError: 'j' object has no attribute 'onOutput'
+-keep interface com.panel.corescript.engine.ScriptRunListener { *; }
+-keepclassmembers class * implements com.panel.corescript.engine.ScriptRunListener {
+    public void onOutput(java.lang.String, com.panel.corescript.engine.OutputStream, java.lang.String);
+    public void onFinished(java.lang.String, com.panel.corescript.engine.ExitKind, java.lang.String);
+}
+-keep class com.panel.corescript.engine.PauseFlag { *; }
+-keep class com.panel.corescript.engine.python.PythonEngine$StopFlag { *; }
+
+# 局域网接收服务 Gson DTO（避免 release 混淆导致导入变量/文件字段失配）
+-keep class com.panel.app.data.local.LanEnvPayload { *; }
+-keep class com.panel.app.data.local.LanImportRequest { *; }
+-keep class com.panel.app.data.local.LanFilePayload { *; }
+-keep class com.panel.app.data.local.LanFileImportRequest { *; }

@@ -1,6 +1,7 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
 import java.io.FileInputStream
+import java.security.KeyStore
 
 plugins {
     alias(libs.plugins.android.application)
@@ -44,9 +45,12 @@ android {
     val keyAliasVal = System.getenv("RELEASE_KEY_ALIAS") ?: localProps.getProperty("RELEASE_KEY_ALIAS")
     val keyPasswordVal = System.getenv("RELEASE_KEY_PASSWORD") ?: localProps.getProperty("RELEASE_KEY_PASSWORD")
 
-    val hasReleaseSigning = !storeFilePath.isNullOrBlank() &&
-            file(storeFilePath).exists() &&
-            !storePasswordVal.isNullOrBlank()
+    val releaseSigningValuesPresent = !storeFilePath.isNullOrBlank() &&
+            !storePasswordVal.isNullOrBlank() &&
+            !keyAliasVal.isNullOrBlank() &&
+            !keyPasswordVal.isNullOrBlank()
+    val releaseKeystoreExists = !storeFilePath.isNullOrBlank() && file(storeFilePath).isFile
+    val hasReleaseSigning = releaseSigningValuesPresent && releaseKeystoreExists
 
     signingConfigs {
         if (hasReleaseSigning) {
@@ -64,15 +68,36 @@ android {
             // 启用 R8 代码压缩与混淆，并同步剪裁未被引用资源
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = if (hasReleaseSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+    }
+
+    // Fail at packaging time rather than silently producing a release artifact signed
+    // with the debug key. Debug variants remain buildable without release secrets.
+    tasks.configureEach {
+        if ((name.startsWith("package") || name.startsWith("bundle")) && name.endsWith("Release")) {
+            doFirst {
+                if (!releaseSigningValuesPresent) {
+                    throw GradleException("Release signing is required. Set RELEASE_STORE_FILE, RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS and RELEASE_KEY_PASSWORD.")
+                }
+                if (!releaseKeystoreExists) {
+                    throw GradleException("Release keystore does not exist or is not a file: $storeFilePath")
+                }
+                try {
+                    KeyStore.getInstance("JKS").apply {
+                        FileInputStream(file(storeFilePath!!)).use { stream ->
+                            load(stream, storePasswordVal!!.toCharArray())
+                        }
+                        requireNotNull(getKey(keyAliasVal, keyPasswordVal!!.toCharArray()))
+                    }
+                } catch (e: Exception) {
+                    throw GradleException("Release signing configuration is invalid (keystore, alias or password).", e)
+                }
+            }
         }
     }
 
@@ -101,6 +126,8 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.toVersion(libs.versions.jvmTarget.get())
         targetCompatibility = JavaVersion.toVersion(libs.versions.jvmTarget.get())
+        // Sora TextMate 在 Android 13 以下需要 Java 8+ API 脱糖
+        isCoreLibraryDesugaringEnabled = true
     }
 
     kotlin {
@@ -119,6 +146,10 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+}
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 dependencies {
@@ -148,6 +179,9 @@ dependencies {
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.zstd.jni)
+    implementation(libs.sora.editor)
+    implementation(libs.sora.editor.textmate)
+    coreLibraryDesugaring(libs.desugar.jdk.libs)
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

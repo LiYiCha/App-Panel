@@ -7,6 +7,7 @@
 import os
 import sys
 import time
+import json
 import traceback
 import runpy
 
@@ -41,14 +42,24 @@ class _OutputWriter:
         return False
 
 
-def run_script(entry_path, work_dir, deps_dir, args, listener, run_id, out_enum, err_enum, stop_flag, pause_flag):
+def run_script(entry_path, work_dir, deps_dir, args, listener, run_id, out_enum, err_enum, stop_flag, pause_flag, env_json=None):
     """执行脚本并返回退出码：0 成功、130 被停止、其他为失败
 
     pause_flag 非空时支持暂停：trace 回调中阻塞等待恢复；暂停中收到停止则优先退出。
+    env_json 为本地变量 JSON，执行前写入 os.environ。
     """
+    if env_json:
+        try:
+            for key, value in json.loads(env_json).items():
+                os.environ[str(key)] = str(value)
+        except Exception:
+            pass
     if deps_dir:
         sys.path.insert(0, deps_dir)
     os.chdir(work_dir)
+    # 项目根目录加入模块搜索路径，支持项目内 import
+    if work_dir not in sys.path:
+        sys.path.insert(0, work_dir)
     sys.argv = [entry_path] + list(args)
 
     saved_out, saved_err = sys.stdout, sys.stderr

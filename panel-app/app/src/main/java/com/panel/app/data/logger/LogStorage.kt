@@ -2,6 +2,8 @@ package com.panel.app.data.logger
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.google.gson.Gson
+import com.google.gson.GsonBuilder
 import java.io.File
 import java.text.ParseException
 import java.text.SimpleDateFormat
@@ -10,35 +12,24 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * 调试日志的落盘存储。
+ * 调试事件的落盘存储（按天 JSONL）。
  *
- * ### 为什么要落盘（而不是只放内存）
- * 之前的崩溃日志写在 `AppLogger.logs`（Compose 快照列表）里：
- *  1. 崩溃发生在 OkHttp 后台线程，往快照列表写会再抛一次并发异常；
- *  2. 就算写进去了，进程马上就死，内存列表随之消失 —— 下次冷启动是全新空列表，
- *     所以控制台**永远看不到崩溃原因**。
- *
- * 崩溃处理器里必须**同步**写文件（那是进程死前最后的机会），
- * 普通日志则走单线程执行器异步写，不阻塞 UI。
- *
- * ### 存储位置
- * 首选 App 自己的 media 目录：`/sdcard/Android/media/com.panel.app/files/logs`。
- * 选这里而不是 `Android/data` 是有原因的：Android 11+ 对 `Android/data`
- * 做了访问隔离，第三方文件管理器（包括 MT 管理器）直读会受限；
- * 而 `Android/media/<包名>/` 无需任何授权即可被任意文件管理器浏览。
- * media 目录不可用时依次回退到 `getExternalFilesDir()/logs` 与应用私有目录。
- *
- * ### 文件组织
- * 按天一个文件：`panel-log-2026-09-02.log`，方便按时间定位与按保留天数清理。
+ * - 每行一个完整 [DebugEvent]（Gson 序列化），响应体等大字段**不截断**；
+ * - 崩溃同步写（进程死前最后机会），普通事件异步写；
+ * - 目录沿用 `/sdcard/Android/media/<包名>/files/logs`，方便文件管理器直接浏览；
+ * - 保留策略 7/30/90 天或永久，启动与修改设置时自动清理；
+ * - 导出从磁盘完整读取，不依赖内存列表（内存里的大 body 会截断）。
  */
 object LogStorage {
 
     private const val DIR_NAME = "logs"
-    private const val FILE_PREFIX = "panel-log-"
-    private const val FILE_EXT = ".log"
+    private const val FILE_PREFIX = "panel-debug-"
+    private const val LEGACY_PREFIX = "panel-log-"
+    private const val FILE_EXT = ".jsonl"
+    private const val LEGACY_EXT = ".log"
+    private const val MAX_TOTAL_BYTES = 100L * 1024 * 1024
     private const val PREFS_NAME = "panel_log_prefs"
     private const val KEY_RETENTION = "log_retention_days"
-    private const val SEPARATOR = "──────────────────────────────────────────"
 
     /** 永久保留（不自动清理） */
     const val KEEP_FOREVER = -1
@@ -47,10 +38,12 @@ object LogStorage {
         Thread(r, "PanelLogWriter").apply { isDaemon = true }
     }
 
-    // SimpleDateFormat 只在单线程执行器与崩溃线程使用，统一在 writeLock 内调用保证线程安全
     private val writeLock = Any()
     private val dayFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     private val fullFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+
+    private val gson: Gson = GsonBuilder().create()
+    private val prettyGson: Gson = GsonBuilder().setPrettyPrinting().create()
 
     private var appContext: Context? = null
 
@@ -64,9 +57,8 @@ object LogStorage {
 
     fun logDir(): File {
         val ctx = appContext ?: return File(DIR_NAME)
-        // 首选 App 自己的 media 目录（/sdcard/Android/media/<包名>/files/logs）：
-        // Android 11+ 上 Android/data 被隔离，第三方文件管理器直读受限；
-        // Android/media 无需任何授权即可被 MT 管理器等工具直接浏览
+        // 首选 App 自己的 media 目录：Android 11+ 上 Android/data 被隔离，
+        // Android/media 无需授权即可被第三方文件管理器直接浏览
         @Suppress("DEPRECATION")
         val media = ctx.getExternalMediaDirs()?.firstOrNull()?.let { File(it, DIR_NAME) }
         if (media != null) return media
@@ -82,8 +74,22 @@ object LogStorage {
     private fun todayFile(): File = File(logDir(), currentFileName())
 
     private fun allLogFiles(): List<File> =
-        logDir().listFiles()?.filter { it.name.startsWith(FILE_PREFIX) && it.name.endsWith(FILE_EXT) }
+        logDir().listFiles()
+            ?.filter {
+                (it.name.startsWith(FILE_PREFIX) && it.name.endsWith(FILE_EXT)) ||
+                    (it.name.startsWith(LEGACY_PREFIX) && it.name.endsWith(LEGACY_EXT))
+            }
             ?.sortedByDescending { it.name } ?: emptyList()
+
+    private fun pruneToSizeLimit() {
+        var total = allLogFiles().sumOf { it.length() }
+        if (total <= MAX_TOTAL_BYTES) return
+        allLogFiles().sortedBy { it.name }.forEach { file ->
+            if (total <= MAX_TOTAL_BYTES) return
+            val length = file.length()
+            if (runCatching { file.delete() }.getOrDefault(false)) total -= length
+        }
+    }
 
     // ---------------------------------------------------------- 保留天数
 
@@ -101,7 +107,10 @@ object LogStorage {
     /** 启动与修改保留天数时调用：删除超出保留期的日志文件 */
     fun pruneExpired() {
         val days = retentionDays()
-        if (days == KEEP_FOREVER) return
+        if (days == KEEP_FOREVER) {
+            pruneToSizeLimit()
+            return
+        }
         val cutoff = System.currentTimeMillis() - days.toLong() * 24L * 3600L * 1000L
         allLogFiles().forEach { file ->
             val fileTime = parseFileDate(file.name) ?: file.lastModified()
@@ -109,10 +118,13 @@ object LogStorage {
                 runCatching { file.delete() }
             }
         }
+        pruneToSizeLimit()
     }
 
     private fun parseFileDate(name: String): Long? = try {
-        val raw = name.removePrefix(FILE_PREFIX).removeSuffix(FILE_EXT)
+        val raw = name
+            .removePrefix(FILE_PREFIX).removePrefix(LEGACY_PREFIX)
+            .removeSuffix(FILE_EXT).removeSuffix(LEGACY_EXT)
         synchronized(writeLock) { dayFormat.parse(raw)?.time }
     } catch (_: ParseException) {
         null
@@ -122,22 +134,24 @@ object LogStorage {
 
     // ---------------------------------------------------------- 写入
 
-    /** 普通日志：异步写，不阻塞调用线程 */
-    fun appendAsync(entry: LogEntry) {
-        ioExecutor.execute { appendSync(entry) }
+    /** 普通事件：异步写，不阻塞调用线程 */
+    fun appendAsync(event: DebugEvent) {
+        ioExecutor.execute { appendSync(event) }
     }
 
     /**
-     * 同步写盘。**仅供崩溃处理器使用**——进程随时会死，不能依赖异步队列。
+     * 同步写盘。**崩溃处理器必须用这个**——进程随时会死，不能依赖异步队列。
      * 内部加锁，允许与 IO 线程并发调用。
      */
-    fun appendSync(entry: LogEntry) {
+    fun appendSync(event: DebugEvent) {
         val file = todayFile()
         try {
+            val line = gson.toJson(event)
             synchronized(writeLock) {
                 file.parentFile?.let { if (!it.exists()) it.mkdirs() }
-                file.appendText(render(entry), Charsets.UTF_8)
+                file.appendText(line + "\n", Charsets.UTF_8)
             }
+            if (file.length() > MAX_TOTAL_BYTES / 2) pruneToSizeLimit()
         } catch (_: Exception) {
             // 日志写失败绝不能反过来把 App 打崩
         }
@@ -147,160 +161,165 @@ object LogStorage {
 
     fun now(): String = synchronized(writeLock) { fullFormat.format(Date()) }
 
-    private fun render(e: LogEntry): String = buildString {
-        append(SEPARATOR).append('\n')
-        append(e.timestamp).append("  [").append(e.level).append("]  [").append(e.tag).append("]\n")
-        // HTTP 条目的一行摘要 "[GET] 200 (57ms) http://..." 已含全部关键信息，
-        // 不再重复输出 方法/URL/状态码 三行；解析端从该行反解字段
-        append(e.message).append('\n')
-        if (!e.requestBody.isNullOrBlank()) append("请求入参:\n").append(e.requestBody).append('\n')
-        if (!e.responseBody.isNullOrBlank()) append("响应数据:\n").append(e.responseBody).append('\n')
-        if (!e.error.isNullOrBlank()) append("异常报错:\n").append(e.error).append('\n')
-        append('\n')
-    }
+    // ---------------------------------------------------------- 读取 / 导出
 
-    // ---------------------------------------------------------- 解析（回灌用）
-
-    /** 解析日志文件尾部文本，恢复成带原始 level/tag 的条目列表 */
-    fun parseTailToEntries(tail: String, maxEntries: Int = 30): List<LogEntry> {
-        val blocks = tail.split(SEPARATOR)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .takeLast(maxEntries)
-        val result = ArrayList<LogEntry>(blocks.size)
-        for (block in blocks) {
-            result.add(parseBlock(block))
-        }
-        return result
-    }
-
-    private fun parseBlock(block: String): LogEntry {
-        val lines = block.lines()
-        val header = lines.firstOrNull() ?: ""
-        // header 格式: "2026-09-21 10:00:00.000  [HTTP_OK]  [HTTP]"
-        val headerMatch = Regex("""^(\S+\s+\S+)\s+\[(\w+)\]\s+\[([^\]]*)\]""").find(header)
-        val timestamp = headerMatch?.groupValues?.get(1) ?: now()
-        val levelStr = headerMatch?.groupValues?.get(2) ?: "INFO"
-        val tag = headerMatch?.groupValues?.get(3) ?: "上次会话"
-        val level = runCatching { LogLevel.valueOf(levelStr) }.getOrDefault(LogLevel.INFO)
-
-        // 去掉 header 行，剩余为 message 及可选的结构化字段
-        val rest = lines.drop(1).joinToString("\n").trim()
-        val message = StringBuilder()
-        var method: String? = null
-        var url: String? = null
-        var code: Int? = null
-        var durationMs: Long? = null
-        var requestBody: String? = null
-        var responseBody: String? = null
-        var error: String? = null
-
-        // 新格式：HTTP 条目首行 "[GET] 200 (57ms) http://..." 自带全部字段，直接反解；
-        // 旧格式的 方法:/URL:/状态码: 行仍由下面的 fieldRegex 兼容解析
-        var bodyText = rest
-        val httpLineMatch = Regex("""^\[(\w+)\]\s+(\d+)\s+\((\d+)ms\)\s+(\S+)\s*$""")
-            .find(rest.lines().firstOrNull() ?: "")
-        if (httpLineMatch != null) {
-            method = httpLineMatch.groupValues[1]
-            code = httpLineMatch.groupValues[2].toIntOrNull()
-            durationMs = httpLineMatch.groupValues[3].toLongOrNull()
-            url = httpLineMatch.groupValues[4]
-            bodyText = rest.substringAfter('\n', "")
-        }
-
-        val fieldRegex = Regex("""^(方法|URL|状态码|请求入参|响应数据|异常报错):""")
-        var currentField: String? = null
-        val currentValue = StringBuilder()
-
-        fun flushField() {
-            when (currentField) {
-                "方法" -> method = currentValue.toString().trim()
-                "URL" -> url = currentValue.toString().trim()
-                "状态码" -> {
-                    val raw = currentValue.toString().trim()
-                    Regex("""(\d+)""").find(raw)?.let { code = it.groupValues[1].toIntOrNull() }
-                    Regex("""耗时:\s*(\d+)""").find(raw)?.let { durationMs = it.groupValues[1].toLongOrNull() }
+    /**
+     * 冷启动回灌：只读最近一个日志文件尾部（默认 1MB / [maxEvents] 条），
+     * 让控制台仍能看到上次会话末尾，尤其是崩溃记录。
+     */
+    fun readLatestEvents(maxEvents: Int = 30, maxBytes: Long = 1024 * 1024): List<DebugEvent> {
+        val files = allLogFiles().filter { it.name.endsWith(FILE_EXT) }
+        for (file in files) {
+            if (!file.exists() || file.length() == 0L) continue
+            try {
+                val lines = ArrayDeque<String>(maxEvents)
+                file.inputStream().bufferedReader(Charsets.UTF_8).use { reader ->
+                    val skipBytes = (file.length() - maxBytes).coerceAtLeast(0)
+                    if (skipBytes > 0) {
+                        // 逐字符跳过，避免 InputStreamReader.skip 按字符数跳字节导致错位
+                        var remaining = skipBytes
+                        while (remaining > 0) {
+                            val skipped = reader.skip(remaining)
+                            if (skipped <= 0) break
+                            remaining -= skipped
+                        }
+                        reader.readLine() // 丢弃可能被截断的第一行
+                    }
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        if (line!!.isNotBlank()) {
+                            if (lines.size >= maxEvents) lines.removeFirst()
+                            lines.addLast(line!!)
+                        }
+                    }
                 }
-                "请求入参" -> requestBody = currentValue.toString().trim()
-                "响应数据" -> responseBody = currentValue.toString().trim()
-                "异常报错" -> error = currentValue.toString().trim()
-            }
-            currentField = null
-            currentValue.clear()
-        }
-
-        for (line in bodyText.lines()) {
-            val match = fieldRegex.find(line)
-            if (match != null) {
-                flushField()
-                currentField = match.groupValues[1]
-                val afterColon = line.substring(match.range.last + 1).trim()
-                if (afterColon.isNotEmpty()) currentValue.append(afterColon)
-            } else if (currentField != null) {
-                if (currentValue.isNotEmpty()) currentValue.append('\n')
-                currentValue.append(line)
-            } else {
-                if (message.isNotEmpty()) message.append('\n')
-                message.append(line)
+                val events = lines.mapNotNull { parseLine(it) }.sortedBy { it.timeMs }
+                if (events.isNotEmpty()) return events
+            } catch (_: Exception) {
+                continue
             }
         }
-        flushField()
-
-        return LogEntry(
-            timestamp = timestamp,
-            level = level,
-            tag = tag,
-            message = message.toString().trim(),
-            method = method,
-            url = url,
-            code = code,
-            durationMs = durationMs,
-            requestBody = requestBody,
-            responseBody = responseBody,
-            error = error
-        )
+        return emptyList()
     }
 
-    // ---------------------------------------------------------- 清理 / 读取
-
-    /** 清除"当前"日志：今天的文件 + 由调用方负责清空内存列表 */
-    fun clearCurrent() {
-        runCatching { todayFile().delete() }
+    /** 从磁盘读取全部日志（按时间升序），导出与完整查看使用 */
+    fun readAllEvents(): List<DebugEvent> {
+        val result = ArrayList<DebugEvent>()
+        val files = allLogFiles()
+            .filter { it.name.endsWith(FILE_EXT) }
+            .sortedBy { it.name }
+        for (file in files) {
+            try {
+                file.forEachLine(Charsets.UTF_8) { line ->
+                    if (line.isNotBlank()) parseLine(line)?.let { result.add(it) }
+                }
+            } catch (_: Exception) {
+                // 单个文件损坏不影响其它文件导出
+            }
+        }
+        return result.sortedBy { it.timeMs }
     }
 
-    /** 清除全部日志：所有日志文件 + 由调用方负责清空内存列表 */
+    private fun parseLine(line: String): DebugEvent? = try {
+        val event = gson.fromJson(line, DebugEvent::class.java)
+        @Suppress("SENSELESS_COMPARISON")
+        if (event == null || event.category == null || event.timeMs <= 0L ||
+            event.sessionId.isNullOrBlank()
+        ) {
+            null
+        } else {
+            event
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    /** 文本导出格式（包含完整请求/响应体与堆栈） */
+    fun exportAsText(events: List<DebugEvent>): String = buildString {
+        append("Panel 调试日志导出 · ").append(now()).append('\n')
+        append("共 ").append(events.size).append(" 条事件\n")
+        append("============================================================\n")
+        for (e in events) {
+            append('\n')
+            append(DebugFormat.dateTime(e.timeMs))
+            append("  [").append(categoryLabel(e.category)).append(']')
+            append("  [").append(e.level).append("]")
+            if (e.tag.isNotBlank()) append("  [").append(e.tag).append(']')
+            append('\n')
+            append("会话: ").append(e.sessionId)
+            append("  链路: ").append(e.traceId ?: "未关联操作")
+            if (!e.screen.isNullOrBlank()) append("  页面: ").append(e.screen)
+            if (!e.action.isNullOrBlank()) append("  操作: ").append(e.action)
+            append('\n')
+            if (e.category == DebugCategory.NETWORK) {
+                append(e.method ?: "HTTP").append(' ').append(e.url ?: "")
+                e.code?.let { append("\n状态码: ").append(it) }
+                e.durationMs?.let { append("\n耗时: ").append(it).append("ms") }
+                if (!e.requestBody.isNullOrBlank()) append("\n请求体:\n").append(e.requestBody)
+                if (!e.responseBody.isNullOrBlank()) append("\n响应体:\n").append(e.responseBody)
+            }
+            if (e.message.isNotBlank()) append("\n消息: ").append(e.message)
+            if (!e.error.isNullOrBlank()) append("\n异常: ").append(e.error)
+            if (!e.stackTrace.isNullOrBlank()) append("\n堆栈:\n").append(e.stackTrace)
+            if (e.meta.isNotEmpty()) {
+                append("\n附加: ").append(e.meta.entries.joinToString("; ") { "${it.key}=${it.value}" })
+            }
+            append("\n------------------------------------------------------------\n")
+        }
+    }
+
+    /** JSON 导出（完整事件结构） */
+    fun exportAsJson(events: List<DebugEvent>): String = prettyGson.toJson(events)
+
+    // ---------------------------------------------------------- 清理
+
+    /** 清除全部日志：所有日志文件（含旧格式） */
     fun clearAll() {
         allLogFiles().forEach { runCatching { it.delete() } }
     }
 
     /**
-     * 读取最近一份日志文件的末尾内容（流式，只读尾部 N 行，避免大文件 OOM）。
-     * 冷启动时用它把"上次会话"（尤其上次崩溃）恢复进控制台内存列表。
+     * 删除指定事件：按事件发生日期定位当天 JSONL，过滤对应 id 后原子重写。
+     * 调用方需在 IO 线程执行。返回是否全部成功。
      */
-    fun readLatestTail(maxLines: Int = 80, maxBytes: Long = 128 * 1024): String? {
-        val files = allLogFiles()
-        for (file in files) {
-            if (!file.exists() || file.length() == 0L) continue
+    fun deleteEvents(events: List<DebugEvent>): Boolean {
+        if (events.isEmpty()) return true
+        var success = true
+        val byFile = events.groupBy { File(logDir(), FILE_PREFIX + dayOf(it.timeMs) + FILE_EXT) }
+        byFile.forEach { (file, list) ->
+            if (!file.isFile) return@forEach
             try {
-                val lines = ArrayDeque<String>(maxLines)
-                file.inputStream().bufferedReader(Charsets.UTF_8).use { reader ->
-                    // 只跳到文件末尾前 maxBytes 处，避免把整个大文件读进内存
-                    val skipBytes = (file.length() - maxBytes).coerceAtLeast(0)
-                    if (skipBytes > 0) {
-                        reader.skip(skipBytes)
-                        reader.readLine() // 丢弃可能不完整的第一行
-                    }
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        if (lines.size >= maxLines) lines.removeFirst()
-                        lines.addLast(line!!)
+                val ids = list.map { it.id }.toSet()
+                val kept = ArrayList<String>()
+                file.forEachLine(Charsets.UTF_8) { line ->
+                    if (line.isNotBlank()) {
+                        val parsed = parseLine(line)
+                        if (parsed == null || parsed.id !in ids) kept.add(line)
                     }
                 }
-                if (lines.isNotEmpty()) return lines.joinToString("\n")
+                val content = buildString {
+                    kept.forEach { append(it).append('\n') }
+                }
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(content, Charsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(content, Charsets.UTF_8)
+                    tmp.delete()
+                }
             } catch (_: Exception) {
-                continue
+                success = false
             }
         }
-        return null
+        return success
+    }
+
+    private fun dayOf(timeMs: Long): String =
+        synchronized(writeLock) { dayFormat.format(Date(timeMs)) }
+
+    fun categoryLabel(category: DebugCategory): String = when (category) {
+        DebugCategory.NETWORK -> "网络"
+        DebugCategory.APP_EVENT -> "应用事件"
+        DebugCategory.ERROR -> "异常"
+        DebugCategory.CRASH -> "崩溃"
     }
 }

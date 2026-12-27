@@ -48,6 +48,7 @@ fun SettingsScreen(
     onOpenSubscriptionsScreen: () -> Unit = {},
     onOpenApps: () -> Unit = {},
     onOpenLocalScripts: () -> Unit = {},
+    onOpenLanReceiver: () -> Unit = {},
     onOpenOtherSettings: () -> Unit = {},
     onOpenDevConsole: () -> Unit = {},
     localScriptEnabled: Boolean = false,
@@ -365,8 +366,8 @@ fun SettingsScreen(
             if (localScriptEnabled) {
                 ModernNavTile(
                     icon = Icons.Default.Code,
-                    title = "本地模式",
-                    desc = "脚本 · 依赖 · 记录",
+                    title = "本地",
+                    desc = "任务 · 环境 · 文件",
                     badge = null,
                     badgeColor = null,
                     modifier = Modifier.weight(1f),
@@ -374,15 +375,24 @@ fun SettingsScreen(
                 )
             }
             ModernNavTile(
-                icon = Icons.Default.Settings,
-                title = "其他",
-                desc = "通知 · 缓存 · 加速 · 更新",
+                icon = Icons.Default.WifiTethering,
+                title = "局域网接收",
+                desc = "接收环境变量推送",
                 badge = null,
                 badgeColor = null,
                 modifier = Modifier.weight(1f),
-                onClick = onOpenOtherSettings
+                onClick = onOpenLanReceiver
             )
         }
+        ModernNavTile(
+            icon = Icons.Default.Settings,
+            title = "其他",
+            desc = "通知 · 缓存 · 加速 · 更新",
+            badge = null,
+            badgeColor = null,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = onOpenOtherSettings
+        )
         // 调试模式开启时：设置主页直达日志入口（快速查看，无需进二级页）
         if (uiState.isDevMode) {
             ModernNavTile(

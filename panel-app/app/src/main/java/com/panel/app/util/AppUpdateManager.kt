@@ -50,6 +50,8 @@ object AppUpdateManager {
      * 检查 GitHub 仓库最新发布的 Release 版本
      */
     suspend fun checkForUpdate(): Result<AppUpdateInfo> = withContext(Dispatchers.IO) {
+        // 调试控制台：检查更新单独成链，GitHub 主/备请求都归入该链路
+        com.panel.app.data.logger.AppLogger.beginTrace("检查更新")
         try {
             // 优先直连 GitHub，异常或非 2xx（如 403 限流）时走 gh-proxy.com API 代理
             val resp = runCatching { api.getLatestRelease(GITHUB_OWNER, GITHUB_REPO) }

@@ -227,6 +227,10 @@ class CodeSyntaxVisualTransformation(
     )
 }
 
+/** 判断当前表面色是否偏暗，供只读代码行高亮选择配色 */
+fun isDarkSurface(color: Color): Boolean =
+    (color.red * 0.299f + color.green * 0.587f + color.blue * 0.114f) < 0.5f
+
 /**
  * 具有行号槽位、语法高亮与轻量现代感的代码编辑器组件。
  *

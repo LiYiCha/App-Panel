@@ -1,7 +1,5 @@
 package com.panel.app.ui.screens
 
-import android.net.Uri
-import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -10,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.panel.app.ui.components.VerticalScrollbar
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -26,10 +26,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.panel.app.data.io.ImportedTextFile
+import com.panel.app.data.io.TextFileImporter
 import com.panel.app.data.model.ScriptNode
 import com.panel.app.ui.components.ActionButtonSmall
+import com.panel.app.ui.components.ImportDuplicateStrategy
+import com.panel.app.ui.components.ImportProgress
+import com.panel.app.ui.components.ImportReport
+import com.panel.app.ui.components.ImportReportDialog
+import com.panel.app.ui.components.ScriptImportSheet
 import com.panel.app.ui.components.SearchPillField
 import com.panel.app.ui.viewmodel.MainViewModel
+import kotlinx.coroutines.launch
+
+/** 远程脚本单文件导入上限 */
+private const val MAX_REMOTE_IMPORT_BYTES = 10L * 1024 * 1024
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -42,47 +53,57 @@ fun ScriptsScreen(
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
+    val scope = rememberCoroutineScope()
 
     var searchQuery by remember { mutableStateOf("") }
     var deletingNode by remember { mutableStateOf<ScriptNode?>(null) }
     var renamingNode by remember { mutableStateOf<ScriptNode?>(null) }
     var showFolderDialog by remember { mutableStateOf(false) }
     var showNewScriptDialog by remember { mutableStateOf(false) }
-    var importedFileName by remember { mutableStateOf("") }
-    var importedFileContent by remember { mutableStateOf("") }
-    var showImportConfirmDialog by remember { mutableStateOf(false) }
+    var importFiles by remember { mutableStateOf<List<ImportedTextFile>>(emptyList()) }
+    var importReadFailures by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var showImportSheet by remember { mutableStateOf(false) }
+    var importStrategy by remember { mutableStateOf(ImportDuplicateStrategy.SKIP) }
+    var importProgress by remember { mutableStateOf<ImportProgress?>(null) }
+    var importReport by remember { mutableStateOf<ImportReport?>(null) }
+    var importTargetDir by remember { mutableStateOf("") }
+    var importDirExpanded by remember { mutableStateOf(false) }
+    var isReadingImport by remember { mutableStateOf(false) }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            val pickedName = runCatching {
-                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx != -1 && cursor.moveToFirst()) cursor.getString(idx) else null
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            isReadingImport = true
+            val result = TextFileImporter.readFiles(
+                context = context,
+                uris = uris,
+                allowedExtensions = TextFileImporter.REMOTE_SCRIPT_EXTENSIONS,
+                maxBytes = MAX_REMOTE_IMPORT_BYTES
+            )
+            isReadingImport = false
+            result.onSuccess { read ->
+                importFiles = read.files
+                importReadFailures = read.failures
+                importTargetDir = ""
+                importStrategy = ImportDuplicateStrategy.SKIP
+                importProgress = null
+                showImportSheet = true
+                if (read.failures.isNotEmpty()) {
+                    Toast.makeText(
+                        context,
+                        "${read.failures.size} 个文件读取失败，已跳过",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
-            }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast("/")?.substringAfterLast(":") ?: "imported_script.js"
-
-            val ext = pickedName.substringAfterLast('.', "").lowercase()
-            val binaryExts = setOf("apk", "zip", "rar", "7z", "tar", "gz", "dex", "so", "bin", "exe", "png", "jpg", "jpeg", "webp", "gif", "mp4", "mp3", "pdf")
-
-            if (binaryExts.contains(ext)) {
-                Toast.makeText(context, "不支持导入二进制文件 ($ext)，请选择代码文本文件", Toast.LENGTH_LONG).show()
-                return@rememberLauncherForActivityResult
+            }.onFailure { e ->
+                Toast.makeText(
+                    context,
+                    "读取文件失败：${e.message ?: "未知错误"}",
+                    Toast.LENGTH_LONG
+                ).show()
             }
-
-            val readContent = runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-            }.getOrNull()
-
-            if (readContent == null) {
-                Toast.makeText(context, "读取本地文件失败", Toast.LENGTH_SHORT).show()
-                return@rememberLauncherForActivityResult
-            }
-
-            importedFileName = pickedName
-            importedFileContent = readContent
-            showImportConfirmDialog = true
         }
     }
 
@@ -154,8 +175,13 @@ fun ScriptsScreen(
                     }
                 }
             } else {
+                val listState = rememberLazyListState()
+                Row(modifier = Modifier.fillMaxSize()) {
                 LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
+                    state = listState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(1.dp),
                     contentPadding = PaddingValues(bottom = 16.dp)
                 ) {
@@ -178,6 +204,13 @@ fun ScriptsScreen(
                             }
                         )
                     }
+                }
+                VerticalScrollbar(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .padding(vertical = 4.dp)
+                )
                 }
             }
         }
@@ -249,9 +282,9 @@ fun ScriptsScreen(
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable {
+                        .clickable(enabled = !isReadingImport) {
                             onDismissCreateDialog()
-                            filePickerLauncher.launch("*/*")
+                            filePickerLauncher.launch(arrayOf("*/*"))
                         },
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
@@ -272,7 +305,12 @@ fun ScriptsScreen(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text("导入本地代码", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                            Text("一键调起文件管理器，导入 .js / .py / .sh / .ts 并直接打开", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                if (isReadingImport) "正在读取本地文件..."
+                                else "可多选 .js / .py / .sh / .ts / .json / .txt，自动识别编码",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                         Icon(Icons.Default.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f), modifier = Modifier.size(20.dp))
                     }
@@ -332,23 +370,88 @@ fun ScriptsScreen(
         )
     }
 
-    if (showImportConfirmDialog) {
-        ImportScriptConfirmDialog(
-            initialFileName = importedFileName,
-            existingDirs = extractDirectories(uiState.scriptTree),
-            onDismiss = { showImportConfirmDialog = false },
-            onConfirm = { fullPath ->
-                showImportConfirmDialog = false
-                viewModel.createScript(fullPath, importedFileContent) { success, msg ->
-                    if (success) {
-                        Toast.makeText(context, "脚本 [$fullPath] 导入成功并打开", Toast.LENGTH_SHORT).show()
-                        onOpenScriptEditor(fullPath)
-                    } else {
-                        Toast.makeText(context, "导入失败: $msg", Toast.LENGTH_SHORT).show()
+    if (showImportSheet) {
+        val importDirs = remember(uiState.scriptTree) { extractDirectories(uiState.scriptTree) }
+        ScriptImportSheet(
+            files = importFiles,
+            targetSelector = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "保存位置",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    ExposedDropdownMenuBox(
+                        expanded = importDirExpanded,
+                        onExpandedChange = {
+                            if (importProgress == null) importDirExpanded = it
+                        }
+                    ) {
+                        OutlinedTextField(
+                            value = importTargetDir.ifBlank { "根目录 (/)" },
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("目标目录", fontSize = 11.sp) },
+                            trailingIcon = {
+                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = importDirExpanded)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                        )
+                        ExposedDropdownMenu(
+                            expanded = importDirExpanded,
+                            onDismissRequest = { importDirExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("根目录 (/)", fontSize = 12.sp) },
+                                onClick = {
+                                    importTargetDir = ""
+                                    importDirExpanded = false
+                                }
+                            )
+                            importDirs.forEach { dir ->
+                                DropdownMenuItem(
+                                    text = { Text(dir, fontSize = 12.sp) },
+                                    onClick = {
+                                        importTargetDir = dir
+                                        importDirExpanded = false
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
-            }
+            },
+            strategy = importStrategy,
+            onStrategyChange = { importStrategy = it },
+            progress = importProgress,
+            onConfirm = {
+                if (importProgress == null) {
+                    importProgress = ImportProgress(0, importFiles.size, "")
+                    viewModel.importScripts(
+                        files = importFiles,
+                        targetDir = importTargetDir,
+                        strategy = importStrategy,
+                        onProgress = { importProgress = it },
+                        onDone = { report ->
+                            importProgress = null
+                            showImportSheet = false
+                            importFiles = emptyList()
+                            importReport = report.copy(
+                                failed = importReadFailures + report.failed
+                            )
+                            importReadFailures = emptyList()
+                        }
+                    )
+                }
+            },
+            onDismiss = { showImportSheet = false }
         )
+    }
+
+    importReport?.let { report ->
+        ImportReportDialog(report = report, onDismiss = { importReport = null })
     }
 
     // 4. 新建文件夹弹窗
@@ -992,75 +1095,3 @@ fun CreateScriptFastDialog(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun ImportScriptConfirmDialog(
-    initialFileName: String,
-    existingDirs: List<String>,
-    onDismiss: () -> Unit,
-    onConfirm: (fullPath: String) -> Unit
-) {
-    var fileName by remember(initialFileName) { mutableStateOf(initialFileName) }
-    var selectedParentDir by remember { mutableStateOf("") }
-    var isDirExpanded by remember { mutableStateOf(false) }
-
-    val dirOptions = remember(existingDirs) {
-        listOf("根目录 (/)" to "") + existingDirs.map { "$it/" to it }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("导入本地代码", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("已读取本地代码文件，请确认保存名称及位置：", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                OutlinedTextField(
-                    value = fileName,
-                    onValueChange = { fileName = it },
-                    label = { Text("脚本文件名", fontSize = 12.sp) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                ExposedDropdownMenuBox(
-                    expanded = isDirExpanded,
-                    onExpandedChange = { isDirExpanded = it }
-                ) {
-                    OutlinedTextField(
-                        value = dirOptions.firstOrNull { it.second == selectedParentDir }?.first ?: "根目录 (/)",
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("保存位置", fontSize = 12.sp) },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = isDirExpanded) },
-                        modifier = Modifier.fillMaxWidth().menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                    )
-                    ExposedDropdownMenu(
-                        expanded = isDirExpanded,
-                        onDismissRequest = { isDirExpanded = false }
-                    ) {
-                        dirOptions.forEach { (label, value) ->
-                            DropdownMenuItem(
-                                text = { Text(label, fontSize = 12.sp) },
-                                onClick = {
-                                    selectedParentDir = value
-                                    isDirExpanded = false
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(onClick = {
-                val clean = fileName.trim().ifEmpty { initialFileName }
-                val fullPath = if (selectedParentDir.isEmpty()) clean else "$selectedParentDir/$clean"
-                onConfirm(fullPath)
-            }) {
-                Text("导入并打开")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        }
-    )
-}

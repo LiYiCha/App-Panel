@@ -7,14 +7,16 @@ import android.net.NetworkCapabilities
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -28,28 +30,35 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.panel.app.data.model.PanelType
 import com.panel.app.data.model.UnifiedTask
-import com.panel.app.script.LocalScriptFeature
 import com.panel.app.ui.components.ActionButtonSmall
 import com.panel.app.ui.components.TwoFactorVerifyDialog
+import com.panel.app.ui.shared.TaskSortType
 import com.panel.app.ui.viewmodel.MainViewModel
+import kotlinx.coroutines.delay
 
 enum class BottomNavScreen(val title: String, val icon: ImageVector) {
-    Tasks("任务列表", Icons.Default.TaskAlt),
+    Tasks("任务", Icons.Default.TaskAlt),
     Envs("环境变量", Icons.Default.DataObject),
-    Scripts("配置与脚本", Icons.Default.Folder),
-    LOCAL("本地", Icons.Default.PhoneAndroid),
-    Settings("系统设置", Icons.Default.Settings)
+    Scripts("文件", Icons.Default.Folder),
+    Settings("设置", Icons.Default.Settings)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -73,12 +82,10 @@ fun MainFlowScreen(
     onOpenSubscriptionsScreen: () -> Unit = {},
     onOpenAppsScreen: () -> Unit = {},
     onOpenLocalScriptsScreen: () -> Unit = {},
+    onOpenLanReceiverScreen: () -> Unit = {},
     onOpenOtherSettingsScreen: () -> Unit = {},
     onOpenEnvRules: () -> Unit = {},
     localScriptEnabled: Boolean = false,
-    localScriptFeature: LocalScriptFeature? = null,
-    onOpenLocalEditor: (String) -> Unit = {},
-    onOpenLocalConsole: (String) -> Unit = {},
     onNavigateToCreateScript: () -> Unit = {},
     /** 引导页预览专用：透传给任务列表展示的假数据，仅展示不落库 */
     previewTasks: List<UnifiedTask>? = null
@@ -136,7 +143,7 @@ fun MainFlowScreen(
     var scriptsSubTab by rememberSaveable { mutableIntStateOf(0) }
 
     // 任务排序（状态提升到顶栏：顶栏排序图标 + 下拉菜单，与批量/新建同一入口层）
-    var taskSortType by remember { mutableStateOf(TaskSortType.DEFAULT) }
+    var taskSortType by rememberSaveable { mutableStateOf(TaskSortType.DEFAULT) }
     var showTaskSortMenu by remember { mutableStateOf(false) }
 
     // 顶部右上角统一动作触发状态（不占用页面主体垂直空间）
@@ -266,9 +273,6 @@ fun MainFlowScreen(
                                 )
                             }
                         }
-                        BottomNavScreen.LOCAL -> {
-                            // 本地模式动作入口内联在各 Tab 内容中，顶栏不额外放按钮
-                        }
                         BottomNavScreen.Settings -> {
                             ActionButtonSmall(
                                 icon = if (uiState.isDarkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
@@ -290,8 +294,7 @@ fun MainFlowScreen(
         bottomBar = {
             NavigationDock(
                 current = selectedTab,
-                entries = if (localScriptEnabled) BottomNavScreen.entries
-                    else BottomNavScreen.entries.filter { it != BottomNavScreen.LOCAL },
+                entries = BottomNavScreen.entries,
                 onSelect = { if (previewTasks == null) viewModel.selectTab(it) },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -380,104 +383,177 @@ fun MainFlowScreen(
                 }
             }
 
-            Crossfade(
-                targetState = selectedTab,
-                animationSpec = tween(durationMillis = 200),
-                label = "tab_crossfade"
-            ) { tab ->
-                when (tab) {
-                    BottomNavScreen.Tasks -> {
-                        TasksScreen(
-                            viewModel = viewModel,
-                            showCreateDialog = showCreateTaskDialog,
-                            onDismissCreateDialog = { showCreateTaskDialog = false },
-                            onOpenTaskDetail = onOpenTaskDetail,
-                            onOpenLog = onOpenLogScreen,
-                            sortType = taskSortType,
-                            onSortTypeChange = { taskSortType = it },
-                            previewTasks = previewTasks
-                        )
+            // 已访问页面常驻组合：切换时只改变绘制层级，不再每次重新组合 + 首帧绘制
+            // 整个新页面（低端机上单次切换可省 100ms 以上）；首次进入某页仍会正常加载。
+            var visitedTabs by remember { mutableStateOf(setOf(BottomNavScreen.Tasks)) }
+            val tabsToCompose = visitedTabs + selectedTab
+            LaunchedEffect(selectedTab) {
+                if (selectedTab !in visitedTabs) visitedTabs = visitedTabs + selectedTab
+            }
+            // 启动后逐个预热其余页签：把「首次切换」的整页组合提前分摊掉，
+            // 否则第一次点某个页签会卡几百毫秒（实测冷切换 61% 掉帧、最长 400ms）。
+            LaunchedEffect(Unit) {
+                withFrameNanos { }
+                BottomNavScreen.entries.forEach { tab ->
+                    if (tab !in visitedTabs) {
+                        delay(220)
+                        visitedTabs = visitedTabs + tab
+                        withFrameNanos { }
                     }
-
-                    BottomNavScreen.Envs -> {
-                        EnvsScreen(
-                            viewModel = viewModel,
-                            showCreateDialog = showCreateEnvDialog,
-                            onDismissCreateDialog = { showCreateEnvDialog = false },
-                            showImportDialog = showImportEnvDialog,
-                            onDismissImportDialog = { showImportEnvDialog = false }
-                        )
-                    }
-
-                    BottomNavScreen.Scripts -> {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            TabRow(selectedTabIndex = scriptsSubTab, modifier = Modifier.fillMaxWidth()) {
-                                Tab(
-                                    selected = scriptsSubTab == 0,
-                                    onClick = { scriptsSubTab = 0 },
-                                    text = { Text("脚本文件 (${uiState.scriptTree.size})", fontSize = 12.sp) }
+                }
+            }
+            // Tab 切换动画：两页一起反向平移、全程不透明（160ms），像卡片互相推挤，
+            // 不使用 alpha，避免全屏离屏合成导致的掉帧；时长再长会明显感觉“点完要等一下”
+            var transitionFrom by remember { mutableStateOf<BottomNavScreen?>(null) }
+            var transitionTo by remember { mutableStateOf(selectedTab) }
+            val tabTransition = remember { Animatable(1f) }
+            LaunchedEffect(selectedTab) {
+                if (selectedTab != transitionTo) {
+                    transitionFrom = transitionTo
+                    transitionTo = selectedTab
+                    tabTransition.snapTo(0f)
+                    tabTransition.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(160, easing = FastOutSlowInEasing)
+                    )
+                    transitionFrom = null
+                }
+            }
+            val tabIndexTo = BottomNavScreen.entries.indexOf(transitionTo)
+            val tabIndexFrom = transitionFrom?.let { BottomNavScreen.entries.indexOf(it) } ?: tabIndexTo
+            val tabDirection = if (tabIndexTo >= tabIndexFrom) 1f else -1f
+            val tabShiftPx = with(LocalDensity.current) { 72.dp.toPx() }
+            val tabBackground = MaterialTheme.colorScheme.background
+            // 页面回调用 remember 固定引用：否则每次切换重组都会生成新 lambda，
+            // 导致常驻的四个页面全部被判为参数变化而重组，切换掉帧
+            val dismissCreateTask = remember { { showCreateTaskDialog = false } }
+            val changeSortType = remember { { type: TaskSortType -> taskSortType = type } }
+            val dismissCreateEnv = remember { { showCreateEnvDialog = false } }
+            val dismissImportEnv = remember { { showImportEnvDialog = false } }
+            val dismissCreateScript = remember { { showCreateScriptDialog = false } }
+            val dismissDirectoryDrawer = remember { { showDirectoryDrawer = false } }
+            val dismissCreateConfig = remember { { showCreateConfigDialog = false } }
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                BottomNavScreen.entries.forEach { tab ->
+                    if (tab in tabsToCompose) {
+                        val isTarget = tab == transitionTo
+                        val isLeaving = tab == transitionFrom
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(tabBackground)
+                                .zIndex(if (isTarget) 1f else 0f)
+                                .graphicsLayer {
+                                    val progress = tabTransition.value
+                                    when {
+                                        // 新页从一侧推入、旧页同时向反方向退出，两层都不透明
+                                        isTarget -> {
+                                            alpha = 1f
+                                            translationX = tabDirection * (1f - progress) * tabShiftPx
+                                        }
+                                        isLeaving -> {
+                                            alpha = 1f
+                                            translationX = -tabDirection * progress * tabShiftPx
+                                        }
+                                        else -> alpha = 0f
+                                    }
+                                }
+                                .then(
+                                    if (isTarget || isLeaving) {
+                                        Modifier
+                                    } else {
+                                        Modifier
+                                            .drawWithContent { /* 非当前页不绘制，但保留组合与状态 */ }
+                                            .clearAndSetSemantics { }
+                                    }
                                 )
-                                Tab(
-                                    selected = scriptsSubTab == 1,
-                                    onClick = { scriptsSubTab = 1 },
-                                    text = { Text("配置文件", fontSize = 12.sp) }
-                                )
+                        ) {
+                            if (isTarget) {
+                                // 透明拦截层：避免点击穿透到下层常驻页面
+                                Box(Modifier.matchParentSize().pointerInput(Unit) {})
                             }
-
-                            Crossfade(
-                                targetState = scriptsSubTab,
-                                animationSpec = tween(durationMillis = 180),
-                                label = "scripts_subtab_crossfade"
-                            ) { subTab ->
-                                if (subTab == 0) {
-                                    ScriptsScreen(
+                            when (tab) {
+                                BottomNavScreen.Tasks -> {
+                                    TasksScreen(
                                         viewModel = viewModel,
-                                        showCreateDialog = showCreateScriptDialog,
-                                        onDismissCreateDialog = { showCreateScriptDialog = false },
-                                        onNavigateToCreateScript = onNavigateToCreateScript,
-                                        onOpenScriptEditor = onOpenScriptEditorScreen
+                                        showCreateDialog = showCreateTaskDialog,
+                                        onDismissCreateDialog = dismissCreateTask,
+                                        onOpenTaskDetail = onOpenTaskDetail,
+                                        onOpenLog = onOpenLogScreen,
+                                        sortType = taskSortType,
+                                        onSortTypeChange = changeSortType,
+                                        previewTasks = previewTasks
                                     )
-                                } else {
-                                    ConfigEditorScreen(
+                                }
+
+                                BottomNavScreen.Envs -> {
+                                    EnvsScreen(
                                         viewModel = viewModel,
-                                        showDirectoryDrawer = showDirectoryDrawer,
-                                        onDismissDirectoryDrawer = { showDirectoryDrawer = false },
-                                        showCreateConfigDialog = showCreateConfigDialog,
-                                        onDismissCreateConfigDialog = { showCreateConfigDialog = false }
+                                        showCreateDialog = showCreateEnvDialog,
+                                        onDismissCreateDialog = dismissCreateEnv,
+                                        showImportDialog = showImportEnvDialog,
+                                        onDismissImportDialog = dismissImportEnv
+                                    )
+                                }
+
+                                BottomNavScreen.Scripts -> {
+                                    Column(modifier = Modifier.fillMaxSize()) {
+                                        TabRow(selectedTabIndex = scriptsSubTab, modifier = Modifier.fillMaxWidth()) {
+                                            Tab(
+                                                selected = scriptsSubTab == 0,
+                                                onClick = { scriptsSubTab = 0 },
+                                                text = { Text("脚本文件 (${uiState.scriptTree.size})", fontSize = 12.sp) }
+                                            )
+                                            Tab(
+                                                selected = scriptsSubTab == 1,
+                                                onClick = { scriptsSubTab = 1 },
+                                                text = { Text("配置文件", fontSize = 12.sp) }
+                                            )
+                                        }
+
+                                        if (scriptsSubTab == 0) {
+                                            ScriptsScreen(
+                                                viewModel = viewModel,
+                                                showCreateDialog = showCreateScriptDialog,
+                                                onDismissCreateDialog = dismissCreateScript,
+                                                onNavigateToCreateScript = onNavigateToCreateScript,
+                                                onOpenScriptEditor = onOpenScriptEditorScreen
+                                            )
+                                        } else {
+                                            ConfigEditorScreen(
+                                                viewModel = viewModel,
+                                                showDirectoryDrawer = showDirectoryDrawer,
+                                                onDismissDirectoryDrawer = dismissDirectoryDrawer,
+                                                showCreateConfigDialog = showCreateConfigDialog,
+                                                onDismissCreateConfigDialog = dismissCreateConfig
+                                            )
+                                        }
+                                    }
+                                }
+
+                                BottomNavScreen.Settings -> {
+                                    SettingsScreen(
+                                        viewModel = viewModel,
+                                        onOpenPanelManager = onOpenPanelManager,
+                                        onOpenDeps = onOpenDepsScreen,
+                                        onNavigateToSwitchAccount = onNavigateToLogin,
+                                        onOpenLoginLogs = onOpenLoginLogsScreen,
+                                        onOpenServerLogs = onOpenServerLogsScreen,
+                                        onOpenDashboard = onOpenDashboardScreen,
+                                        onOpenBackup = onOpenBackupScreen,
+                                        onOpenLogHistory = onOpenLogHistoryScreen,
+                                        onOpenSystemSettings = onOpenSystemSettingsScreen,
+                                        onOpenSubscriptionsScreen = onOpenSubscriptionsScreen,
+                                        onOpenApps = onOpenAppsScreen,
+                                        onOpenLocalScripts = onOpenLocalScriptsScreen,
+                                        onOpenLanReceiver = onOpenLanReceiverScreen,
+                                        onOpenOtherSettings = onOpenOtherSettingsScreen,
+                                        onOpenDevConsole = onOpenDevConsoleScreen,
+                                        localScriptEnabled = localScriptEnabled
                                     )
                                 }
                             }
                         }
-                    }
-
-                    BottomNavScreen.LOCAL -> {
-                        // 内嵌渲染本地模式中心页（embedded：无自身页面壳，顶栏与 Dock 由本层提供）
-                        localScriptFeature?.CenterContent(
-                            initialTab = 0,
-                            onOpenEditor = onOpenLocalEditor,
-                            onOpenConsole = onOpenLocalConsole
-                        )
-                    }
-
-                    BottomNavScreen.Settings -> {
-                        SettingsScreen(
-                            viewModel = viewModel,
-                            onOpenPanelManager = onOpenPanelManager,
-                            onOpenDeps = onOpenDepsScreen,
-                            onNavigateToSwitchAccount = onNavigateToLogin,
-                            onOpenLoginLogs = onOpenLoginLogsScreen,
-                            onOpenServerLogs = onOpenServerLogsScreen,
-                            onOpenDashboard = onOpenDashboardScreen,
-                            onOpenBackup = onOpenBackupScreen,
-                            onOpenLogHistory = onOpenLogHistoryScreen,
-                            onOpenSystemSettings = onOpenSystemSettingsScreen,
-                            onOpenSubscriptionsScreen = onOpenSubscriptionsScreen,
-                            onOpenApps = onOpenAppsScreen,
-                            onOpenLocalScripts = onOpenLocalScriptsScreen,
-                            onOpenOtherSettings = onOpenOtherSettingsScreen,
-                            onOpenDevConsole = onOpenDevConsoleScreen,
-                            localScriptEnabled = localScriptEnabled
-                        )
                     }
                 }
             }
@@ -509,38 +585,59 @@ private fun NavigationDock(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp)
-                .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow)),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             entries.forEach { screen ->
                 val selected = screen == current
+                // 选中态用颜色动画而非瞬间切换：点击立刻有反馈，不再出现胶囊“跳变”
+                val pillColor by animateColorAsState(
+                    targetValue = if (selected) MaterialTheme.colorScheme.primaryContainer
+                    else Color.Transparent,
+                    animationSpec = tween(140, easing = LinearOutSlowInEasing),
+                    label = "dockPill"
+                )
+                val contentColor by animateColorAsState(
+                    targetValue = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    animationSpec = tween(140, easing = LinearOutSlowInEasing),
+                    label = "dockTint"
+                )
+                // 恢复旧样式：未选中仅图标，选中横向展开图标 + 文字
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
-                        .background(
-                            if (selected) MaterialTheme.colorScheme.primaryContainer
-                            else Color.Transparent
-                        )
+                        .background(pillColor)
                         .clickable { onSelect(screen) }
                         .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = screen.icon,
                         contentDescription = screen.title,
-                        tint = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = contentColor,
                         modifier = Modifier.size(22.dp)
                     )
-                    if (selected) {
+                    // 只对文字做横向展开/收拢，相邻图标是平滑滑动而不是瞬移
+                    AnimatedVisibility(
+                        visible = selected,
+                        enter = expandHorizontally(
+                            animationSpec = tween(170, easing = LinearOutSlowInEasing),
+                            expandFrom = Alignment.Start
+                        ) + fadeIn(animationSpec = tween(110)),
+                        exit = shrinkHorizontally(
+                            animationSpec = tween(120, easing = LinearOutSlowInEasing),
+                            shrinkTowards = Alignment.Start
+                        ) + fadeOut(animationSpec = tween(90))
+                    ) {
                         Text(
                             text = screen.title,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                            color = contentColor,
+                            maxLines = 1,
+                            modifier = Modifier.padding(start = 6.dp)
                         )
                     }
                 }
@@ -549,9 +646,9 @@ private fun NavigationDock(
     }
 }
 
-/** 顶栏任务排序入口：图标 + 下拉菜单（六种排序，当前项高亮打勾） */
+/** 顶栏任务排序入口：图标 + 下拉菜单（六种排序，当前项高亮打勾），远程/本地共用 */
 @Composable
-private fun TaskSortMenu(
+fun TaskSortMenu(
     current: TaskSortType,
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,

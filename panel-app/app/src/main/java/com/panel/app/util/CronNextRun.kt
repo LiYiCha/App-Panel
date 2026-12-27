@@ -71,8 +71,9 @@ object CronNextRun {
             ) {
                 val sameDay = cursor.get(Calendar.YEAR) == start.get(Calendar.YEAR) &&
                         cursor.get(Calendar.DAY_OF_YEAR) == start.get(Calendar.DAY_OF_YEAR)
-                val hourLimit = if (sameDay) start.get(Calendar.HOUR_OF_DAY) else 23
-                val minuteLimit = if (sameDay) start.get(Calendar.MINUTE) else 59
+                // 当天从 start 的时刻开始限制；后续日期从 0 点开始，所有小时/分钟都可用
+                val hourLimit = if (sameDay) start.get(Calendar.HOUR_OF_DAY) else 0
+                val minuteLimit = if (sameDay) start.get(Calendar.MINUTE) else 0
 
                 for (h in hours) {
                     if (h < hourLimit) continue

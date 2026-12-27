@@ -1,16 +1,15 @@
 package com.panel.app.script
 
 import android.app.Application
-import androidx.compose.runtime.Composable
 import androidx.navigation.NavGraphBuilder
+import com.panel.app.data.backup.BackupLocalEnv
+import com.panel.app.data.backup.BackupLocalFile
+import com.panel.app.data.backup.BackupLocalRunLog
+import com.panel.app.data.backup.BackupLocalTask
 import com.panel.app.data.backup.RestoreReport
 
-/** 备份/恢复用的本地脚本条目（与变体无关的纯数据载体） */
-data class LocalScriptBackupItem(
-    val name: String,
-    val folder: String = "",
-    val content: String
-)
+/** 本地数据恢复冲突策略 */
+enum class LocalRestoreMode { OVERWRITE, COPY, SKIP }
 
 /**
  * 本地脚本能力（JS / Python 引擎）的功能开关与装配点。
@@ -28,35 +27,83 @@ interface LocalScriptFeature {
     fun init(app: Application)
 
     /** 在 NavHost 内注册本地脚本相关路由（仅 enabled 时由 MainActivity 调用） */
-    fun installRoutes(nav: NavGraphBuilder, openRoute: (String) -> Unit, popBack: () -> Unit)
+    fun installRoutes(
+        nav: NavGraphBuilder,
+        openRoute: (String) -> Unit,
+        popBack: () -> Unit,
+        switchToRemote: () -> Unit = {},
+        onToggleTheme: () -> Unit = {},
+        onOpenBackup: () -> Unit = {},
+        onOpenOtherSettings: () -> Unit = {},
+        onOpenDevConsole: () -> Unit = {},
+        onOpenPermissions: () -> Unit = {}
+    )
 
-    /**
-     * 本地模式中心页内容（主流程 Dock 内嵌渲染，不带页面壳）。
-     * full 渲染脚本/依赖/运行记录三页签；standard 空实现。
-     * 编辑器与控制台仍经 local_editor / local_console 路由跳转。
-     */
-    @Composable
-    fun CenterContent(initialTab: Int, onOpenEditor: (String) -> Unit, onOpenConsole: (String) -> Unit)
-
-    /** 本地脚本库条目数（备份页展示用）；standard 返回 null */
-    fun backupCount(): Int?
-
-    /** 导出本地脚本库（备份用，含文件夹归属）；standard 返回 null */
-    fun exportForBackup(): List<LocalScriptBackupItem>?
-
-    /**
-     * 从备份数据恢复本地脚本库：新建或覆盖同名脚本，文件夹归属一并合并。
-     * 返回逐项报告；standard 返回 null。
-     */
-    fun restoreFromBackup(items: List<LocalScriptBackupItem>): RestoreReport?
-
-    /** 指定名称的脚本是否存在（定时任务的失效检查用）；standard 恒为 false */
+    /** 指定名称的脚本是否存在（旧版定时任务的失效检查用）；standard 恒为 false */
     fun scriptExists(name: String): Boolean = false
 
     /**
-     * 在后台运行指定脚本（定时任务触发用），返回 runId。
+     * 在后台运行指定脚本（旧版定时任务触发用），返回 runId。
      * standard 变体返回失败；调用方应容忍失败并保持后续调度。
      */
     fun runScriptInBackground(name: String): Result<String> =
         Result.failure(IllegalStateException("本地脚本能力不可用"))
+
+    /** 指定 ID 的本地任务是否存在（任务定时调度的失效检查用）；standard 恒为 false */
+    fun taskExists(taskId: String): Boolean = false
+
+    /**
+     * 在后台运行指定任务（任务定时触发用），返回 runId。
+     * 会读取任务参数与本地变量；standard 变体返回失败。
+     */
+    fun runTaskInBackground(taskId: String): Result<String> =
+        Result.failure(IllegalStateException("本地任务能力不可用"))
+
+    // ---------- 本地数据备份（新本地模式） ----------
+
+    /** 本地工作区 / 任务 / 变量条目数；standard 返回 null */
+    fun localBackupCounts(): Triple<Int, Int, Int>? = null
+
+    fun exportLocalFilesForBackup(): List<BackupLocalFile>? = null
+
+    fun exportLocalTasksForBackup(): List<BackupLocalTask>? = null
+
+    fun exportLocalEnvsForBackup(): List<BackupLocalEnv>? = null
+
+    fun restoreLocalFilesFromBackup(
+        items: List<BackupLocalFile>,
+        mode: LocalRestoreMode
+    ): RestoreReport? = null
+
+    fun restoreLocalTasksFromBackup(
+        items: List<BackupLocalTask>,
+        mode: LocalRestoreMode
+    ): RestoreReport? = null
+
+    fun restoreLocalEnvsFromBackup(
+        items: List<BackupLocalEnv>,
+        mode: LocalRestoreMode
+    ): RestoreReport? = null
+
+    // ---------- 本地运行日志备份（默认不参与备份，用户手动勾选） ----------
+
+    /** 运行日志文件数；standard 返回 null */
+    fun localRunLogCount(): Int? = null
+
+    fun exportLocalRunLogsForBackup(): List<BackupLocalRunLog>? = null
+
+    fun restoreLocalRunLogsFromBackup(items: List<BackupLocalRunLog>): RestoreReport? = null
+
+    /** 检查本地工作区文件是否已存在（局域网接收冲突提示用）；standard 恒为 false */
+    fun workspaceFileExists(relativePath: String): Boolean = false
+
+    /**
+     * 局域网接收手动确认后写入本地工作区；
+     * @return 实际写入的相对路径（保留副本时可能带后缀）
+     */
+    fun saveWorkspaceFileFromLan(
+        relativePath: String,
+        content: String,
+        overwrite: Boolean
+    ): Result<String> = Result.failure(UnsupportedOperationException("仅完整版支持本地工作区"))
 }

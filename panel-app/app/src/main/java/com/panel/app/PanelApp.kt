@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import com.panel.app.data.logger.AppLogger
 import com.panel.app.data.remote.NetworkClient
 import com.panel.app.script.LocalScriptFeature
+import com.panel.app.ui.components.SoraEditorInitializer
 import com.panel.app.util.MirrorManager
 import dagger.hilt.android.HiltAndroidApp
 import javax.inject.Inject
@@ -21,15 +22,29 @@ class PanelApp : Application() {
         appContext = applicationContext
         // 初始化日志落盘目录并回灌上次会话的日志尾部（冷启动也能看到上次崩溃）
         AppLogger.init(this)
+        // 初始化局域网环境变量接收服务（默认关闭，用户可在设置页开启）
+        com.panel.app.data.local.LanEnvReceiverServer.init(this)
         // 下载加速镜像管理中心（须先于 LocalScriptKit，PyPI 镜像 provider 依赖其 SP）
         MirrorManager.init(this)
         // 网络安全策略：默认信任自签名证书，保持局域网面板可用；设置页可切换为严格校验
         NetworkClient.setAllowInsecureTls(
             getSharedPreferences("panel_hub_prefs", MODE_PRIVATE)
-                .getBoolean("allow_insecure_tls", true)
+                .getBoolean("allow_insecure_tls", false)
         )
         // 本地脚本引擎（JS/Python）与依赖管理装配（standard 变体为空实现）
         localScriptFeature.init(this)
+
+        // 后台预热 Sora 主题与常用语法（Python / JavaScript），避免首次打开脚本等待正则编译
+        runCatching {
+            kotlin.concurrent.thread(
+                name = "sora-warmup",
+                priority = Thread.MIN_PRIORITY,
+                isDaemon = true
+            ) {
+                SoraEditorInitializer.ensureInitialized(applicationContext)
+                SoraEditorInitializer.preloadCommonLanguages(applicationContext)
+            }
+        }
 
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->

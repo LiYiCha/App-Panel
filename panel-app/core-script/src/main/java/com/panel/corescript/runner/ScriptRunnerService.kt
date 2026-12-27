@@ -17,6 +17,8 @@ import com.panel.corescript.engine.ExitKind
 import com.panel.corescript.engine.OutputStream
 import com.panel.corescript.engine.ScriptEngine
 import com.panel.corescript.engine.ScriptLang
+import com.panel.corescript.engine.ScriptNetworkMode
+import com.panel.corescript.engine.ScriptNetworkPolicy
 import com.panel.corescript.engine.ScriptRunListener
 import com.panel.corescript.engine.ScriptRunRequest
 import com.panel.corescript.engine.ScriptSession
@@ -29,6 +31,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -91,6 +95,42 @@ class ScriptRunnerService : Service() {
         val args = intent.getStringExtra(EXTRA_ARGS)?.takeIf { it.isNotEmpty() }?.split('\n') ?: emptyList()
         val notifyOnFinish = intent.getBooleanExtra(EXTRA_NOTIFY_ON_FINISH, false)
         val entryFile = File(path)
+        val taskId = intent.getStringExtra(EXTRA_TASK_ID)
+        val workDir = intent.getStringExtra(EXTRA_WORK_DIR)?.let { File(it) }
+            ?: entryFile.parentFile ?: filesDir
+        val env = runCatching {
+            val obj = JSONObject(intent.getStringExtra(EXTRA_ENV) ?: "{}")
+            obj.keys().asSequence().associateWith { obj.optString(it) }
+        }.getOrDefault(emptyMap())
+        val networkPolicy = runCatching {
+            val obj = JSONObject(intent.getStringExtra(EXTRA_NETWORK_POLICY) ?: "{}")
+            ScriptNetworkPolicy(
+                mode = ScriptNetworkMode.valueOf(obj.optString("mode", "ANY")),
+                allowedHosts = obj.optJSONArray("allowedHosts")?.let { arr ->
+                    (0 until arr.length()).map { arr.optString(it) }.toSet()
+                }.orEmpty(),
+                allowPrivateIps = obj.optBoolean("allowPrivateIps", true)
+            )
+        }.getOrDefault(ScriptNetworkPolicy())
+
+        if (!isRunRequestPathValid(entryFile, workDir)) {
+            android.util.Log.e(TAG, "拒绝工作区之外的脚本运行请求")
+            // 已被 startForegroundService 拉起：必须先 startForeground 再结束，
+            // 否则系统会判定 5s 内未转前台并直接杀掉进程
+            startForegroundCompat(startId, entryFile.name, lang)
+            stopSelfResult(startId)
+            return
+        }
+
+        // 写入运行元数据：任务详情按 taskId 归档日志，一个任务可有多份按日期排序的日志
+        runCatching {
+            val meta = JSONObject()
+                .put("taskId", taskId ?: "")
+                .put("scriptPath", entryFile.absolutePath)
+                .put("startedAt", System.currentTimeMillis())
+                .put("args", JSONArray(args))
+            File(runLogDir, "$runId.meta.json").writeText(meta.toString())
+        }
 
         startForegroundCompat(startId, entryFile.name, lang)
         scope.launch { pruneRunLogs() }
@@ -106,7 +146,10 @@ class ScriptRunnerService : Service() {
             ScriptRunBus.onRunFinished(runId, ExitKind.FAILED, "已有 Python 脚本在运行")
             if (notifyOnFinish) {
                 runCatching {
-                    notifyRunResult(runId, entryFile, lang, args, ExitKind.FAILED, "已有 Python 脚本在运行")
+                    notifyRunResult(
+                        runId, entryFile, lang, args, ExitKind.FAILED,
+                        "已有 Python 脚本在运行", workDir, env, taskId, networkPolicy
+                    )
                 }
             }
             stopSelfIfIdle()
@@ -117,10 +160,13 @@ class ScriptRunnerService : Service() {
             runId = runId,
             lang = lang,
             entryFile = entryFile,
-            workDir = entryFile.parentFile ?: filesDir,
+            workDir = workDir,
             depsDir = if (lang == ScriptLang.PYTHON) File(filesDir, "py_deps") else File(filesDir, "js_deps"),
-            args = args
+            args = args,
+            env = env,
+            networkPolicy = networkPolicy
         )
+        // 默认保持个人高级模式（任意网络访问）；受限模式可由未来 UI/任务配置注入。
 
         val logFile = File(runLogDir, "$runId.log")
         val writer = Channel<String>(Channel.UNLIMITED)
@@ -152,8 +198,13 @@ class ScriptRunnerService : Service() {
 
         val listener = object : ScriptRunListener {
             override fun onOutput(runId: String, stream: OutputStream, text: String) {
-                ScriptRunBus.onOutput(ConsoleLine(timeFormat.format(Date()), stream, text))
-                writer.trySend(formatLine(timeFormat, stream, text))
+                val safeText = if (com.panel.corescript.engine.ScriptRuntimeSettings.redactSecrets) {
+                    env.values.filter { it.length >= 4 }
+                        .sortedByDescending { it.length }
+                        .fold(text) { value, secret -> value.replace(secret, "***") }
+                } else text
+                ScriptRunBus.onOutput(ConsoleLine(timeFormat.format(Date()), stream, safeText))
+                writer.trySend(formatLine(timeFormat, stream, safeText))
             }
 
             override fun onFinished(runId: String, exitKind: ExitKind, detail: String?) {
@@ -172,7 +223,7 @@ class ScriptRunnerService : Service() {
                 engine.close()
                 if (notifyOnFinish) {
                     runCatching {
-                        notifyRunResult(runId, entryFile, lang, args, exitKind, detail)
+                        notifyRunResult(runId, entryFile, lang, args, exitKind, detail, workDir, env, taskId, networkPolicy)
                     }
                 }
                 stopSelfIfIdle()
@@ -225,6 +276,14 @@ class ScriptRunnerService : Service() {
             stopSelf()
         }
     }
+
+    private fun isRunRequestPathValid(entryFile: File, workDir: File): Boolean = runCatching {
+        val filesRoot = filesDir.canonicalFile.toPath()
+        val entry = entryFile.canonicalFile.toPath()
+        val cwd = workDir.canonicalFile.toPath()
+        entry.startsWith(filesRoot) && cwd.startsWith(filesRoot) &&
+            entry.toFile().isFile && cwd.toFile().isDirectory
+    }.getOrDefault(false)
 
     // ---------- 运行日志 ----------
 
@@ -324,7 +383,11 @@ class ScriptRunnerService : Service() {
         lang: ScriptLang,
         args: List<String>,
         exitKind: ExitKind,
-        detail: String?
+        detail: String?,
+        workDir: File,
+        env: Map<String, String>,
+        taskId: String?,
+        networkPolicy: ScriptNetworkPolicy
     ) {
         // 用户正在使用 App 时不弹结果通知，避免打断当前界面；控制台内可直接看到结果
         if (isAppInForeground()) return
@@ -372,7 +435,11 @@ class ScriptRunnerService : Service() {
                 lang = lang,
                 scriptFile = scriptFile,
                 args = args,
-                notifyOnFinish = true
+                notifyOnFinish = true,
+                workDir = workDir,
+                env = env,
+                taskId = taskId,
+                networkPolicy = networkPolicy
             )
             val retryPending = PendingIntent.getForegroundService(
                 this,
@@ -388,6 +455,7 @@ class ScriptRunnerService : Service() {
     }
 
     companion object {
+        private const val TAG = "ScriptRunnerService"
         private const val CHANNEL_ID = "channel_script_run"
         private const val RESULT_CHANNEL_ID = "channel_script_result"
         private const val NOTIFICATION_ID = 2001
@@ -397,6 +465,7 @@ class ScriptRunnerService : Service() {
 
         /** run_logs 目录保留的历史日志数量上限 */
         private const val MAX_LOG_FILES = 50
+
 
         /** 单次运行时长上限（超时自动停止） */
         private const val RUN_TIMEOUT_MS = 30L * 60 * 1000
@@ -410,6 +479,10 @@ class ScriptRunnerService : Service() {
         private const val EXTRA_PATH = "path"
         private const val EXTRA_ARGS = "args"
         private const val EXTRA_NOTIFY_ON_FINISH = "notifyOnFinish"
+        private const val EXTRA_WORK_DIR = "workDir"
+        private const val EXTRA_ENV = "env"
+        private const val EXTRA_TASK_ID = "taskId"
+        private const val EXTRA_NETWORK_POLICY = "networkPolicy"
 
         /** 与 App 端约定的通知点击跳转参数：MainActivity 读取后导航到对应路由 */
         private const val EXTRA_OPEN_ROUTE = "open_route"
@@ -424,7 +497,11 @@ class ScriptRunnerService : Service() {
             lang: ScriptLang,
             scriptFile: File,
             args: List<String>,
-            notifyOnFinish: Boolean
+            notifyOnFinish: Boolean,
+            workDir: File,
+            env: Map<String, String>,
+            taskId: String?,
+            networkPolicy: ScriptNetworkPolicy
         ): Intent = Intent(context, ScriptRunnerService::class.java)
             .setAction(ACTION_RUN)
             .putExtra(EXTRA_RUN_ID, runId)
@@ -432,6 +509,13 @@ class ScriptRunnerService : Service() {
             .putExtra(EXTRA_PATH, scriptFile.absolutePath)
             .putExtra(EXTRA_ARGS, args.joinToString("\n"))
             .putExtra(EXTRA_NOTIFY_ON_FINISH, notifyOnFinish)
+            .putExtra(EXTRA_WORK_DIR, workDir.absolutePath)
+            .putExtra(EXTRA_ENV, JSONObject(env).toString())
+            .putExtra(EXTRA_TASK_ID, taskId)
+            .putExtra(EXTRA_NETWORK_POLICY, JSONObject()
+                .put("mode", networkPolicy.mode.name)
+                .put("allowedHosts", JSONArray(networkPolicy.allowedHosts.toList()))
+                .put("allowPrivateIps", networkPolicy.allowPrivateIps).toString())
 
         /** 启动脚本运行，返回 runId；UI 用它订阅 [ScriptRunBus] 与查找日志文件 */
         fun start(
@@ -439,10 +523,16 @@ class ScriptRunnerService : Service() {
             lang: ScriptLang,
             scriptFile: File,
             args: List<String> = emptyList(),
-            notifyOnFinish: Boolean = false
+            notifyOnFinish: Boolean = false,
+            workDir: File = scriptFile.parentFile ?: context.filesDir,
+            env: Map<String, String> = emptyMap(),
+            taskId: String? = null,
+            networkPolicy: ScriptNetworkPolicy = ScriptNetworkPolicy()
         ): String {
             val runId = generateRunId()
-            val intent = buildRunIntent(context, runId, lang, scriptFile, args, notifyOnFinish)
+            val intent = buildRunIntent(
+                context, runId, lang, scriptFile, args, notifyOnFinish, workDir, env, taskId, networkPolicy
+            )
             context.startForegroundService(intent)
             return runId
         }

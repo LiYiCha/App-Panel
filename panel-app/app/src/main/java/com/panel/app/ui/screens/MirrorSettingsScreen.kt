@@ -5,11 +5,15 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -31,7 +35,9 @@ fun MirrorPickerRow(
     label: String,
     subtitle: String,
     type: Type,
-    divider: @Composable () -> Unit
+    divider: @Composable () -> Unit,
+    leadingIcon: ImageVector? = null,
+    iconTint: Color = MaterialTheme.colorScheme.primary
 ) {
     var showPicker by remember { mutableStateOf(false) }
     var sources by remember { mutableStateOf(MirrorManager.sources(type)) }
@@ -43,6 +49,8 @@ fun MirrorPickerRow(
         selectedId = MirrorManager.selected(type).id
     }
 
+    val selectedName = sources.firstOrNull { it.id == selectedId }?.name ?: "默认"
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -51,15 +59,50 @@ fun MirrorPickerRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column {
-            Text(label, fontSize = 12.sp)
-            Text(subtitle, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            if (leadingIcon != null) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = iconTint.copy(alpha = 0.12f),
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(leadingIcon, contentDescription = null, tint = iconTint, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+            Column {
+                Text(label, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                Text(subtitle, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
-        Text(
-            "${sources.firstOrNull { it.id == selectedId }?.name ?: "默认"} >",
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.primary
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
+            ) {
+                Text(
+                    selectedName,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+            Icon(
+                Icons.Default.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.size(16.dp)
+            )
+        }
     }
     divider()
 

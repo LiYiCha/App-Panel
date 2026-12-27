@@ -1,6 +1,9 @@
 package com.panel.corescript.engine
 
 import java.io.File
+import java.net.InetAddress
+import java.net.Inet4Address
+import java.net.Inet6Address
 
 /** 脚本语言 */
 enum class ScriptLang(val extension: String, val label: String) {
@@ -26,8 +29,61 @@ data class ScriptRunRequest(
     val workDir: File,
     /** 运行时依赖目录：Python 注入 sys.path；JS 读取已安装的 npm 包注册 require 模块 */
     val depsDir: File? = null,
-    val args: List<String> = emptyList()
+    val args: List<String> = emptyList(),
+    /** 本地变量注入：Python 写入 os.environ；JS 暴露 process.env */
+    val env: Map<String, String> = emptyMap(),
+    val networkPolicy: ScriptNetworkPolicy = ScriptNetworkPolicy()
 )
+
+enum class ScriptNetworkMode { ANY, HTTPS_ONLY, ALLOWLIST }
+
+object ScriptRuntimeSettings {
+    @Volatile
+    var redactSecrets: Boolean = true
+}
+
+data class ScriptNetworkPolicy(
+    val mode: ScriptNetworkMode = ScriptNetworkMode.ANY,
+    val allowedHosts: Set<String> = emptySet(),
+    val allowPrivateIps: Boolean = true
+) {
+    fun allows(url: String): Boolean = try {
+        val parsed = java.net.URI(url)
+        val scheme = parsed.scheme?.lowercase() ?: return false
+        val host = parsed.host?.lowercase() ?: return false
+        if (mode == ScriptNetworkMode.HTTPS_ONLY && scheme != "https") return false
+        if (mode == ScriptNetworkMode.ALLOWLIST && allowedHosts.none {
+                val allowed = it.trim().lowercase().trimEnd('.')
+                allowed.isNotEmpty() && (host == allowed || host.endsWith(".$allowed"))
+            }) return false
+        // Block literal private addresses without DNS. DNS resolution must not run on UI thread.
+        if (!allowPrivateIps) {
+            // Avoid DNS on caller thread. Private-name resolution is intentionally not promised;
+            // enforce address blocks for literal IPv4/IPv6 hosts.
+            val address = runCatching {
+                if (host.contains(':')) InetAddress.getByName(host)
+                else if (host.matches(Regex("[0-9.]+"))) InetAddress.getByName(host)
+                else null
+            }.getOrNull()
+            if (address != null && (address.isLoopbackAddress || address.isLinkLocalAddress || address.isSiteLocalAddress)) return false
+            if (address is Inet6Address && address.address.firstOrNull()?.toInt()?.and(0xfe) == 0xfc) return false
+            if (address is Inet6Address && address.address.firstOrNull()?.toInt()?.and(0xff) == 0xff) return false
+            if (address is Inet4Address) {
+                val b = address.address.map { it.toInt() and 0xff }
+                if (b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224 ||
+                    (b[0] == 169 && b[1] == 254) || (b[0] == 172 && b[1] in 16..31) ||
+                    (b[0] == 192 && b[1] == 168) ||
+                    (b[0] == 100 && b[1] in 64..127) ||
+                    (b[0] == 192 && b[1] == 0 && b[2] == 0) ||
+                    (b[0] == 192 && b[1] == 0 && b[2] == 2) ||
+                    (b[0] == 198 && b[1] in 18..19) ||
+                    (b[0] == 198 && b[1] == 51 && b[2] == 100) ||
+                    (b[0] == 203 && b[1] == 0 && b[2] == 113)) return false
+            }
+        }
+        true
+    } catch (_: Exception) { false }
+}
 
 /** 输出流类型 */
 enum class OutputStream { STDOUT, STDERR }

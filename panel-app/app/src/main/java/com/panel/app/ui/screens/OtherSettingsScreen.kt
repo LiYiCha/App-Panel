@@ -9,6 +9,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,8 +19,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AdminPanelSettings
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -27,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -107,147 +121,49 @@ fun OtherSettingsScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // ==================== 基础设置（分组行样式） ====================
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                    SettingsRow(
-                        title = "网络超时",
-                        subtitle = "面板超时",
-                        value = "${selectedTimeout}s >",
-                        onClick = { showTimeoutDialog = true }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+            val totalCacheBytes = cacheEntries.sumOf { it.sizeBytes }
+            val animConfig = uiState.runningCardAnim
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("信任自签名证书", fontSize = 12.sp)
-                            Text(
-                                if (uiState.allowInsecureTls) {
-                                    "已开启，适配局域网自签名 HTTPS"
-                                } else {
-                                    "已关闭，仅接受系统信任的证书"
-                                },
-                                fontSize = 10.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = uiState.allowInsecureTls,
-                            onCheckedChange = { viewModel.setAllowInsecureTls(it) },
-                            modifier = Modifier.padding(start = 8.dp)
+            // ==================== 顶部概览卡（增强层次感） ====================
+            ElevatedCard(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.elevatedCardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                ),
+                elevation = CardDefaults.elevatedCardElevation(defaultElevation = 0.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(
+                            0.5.dp,
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                            RoundedCornerShape(14.dp)
+                        )
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            "烛龙 Panel · v${BuildConfig.VERSION_NAME}",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            "缓存 ${formatBytes(totalCacheBytes)} · ${if (animConfig.enabled) "动效已开启" else "动效已关闭"}",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-
-                    SettingsRow(
-                        title = "清除缓存",
-                        subtitle = "安装包 · 快照 · 临时文件",
-                        value = "${formatBytes(cacheEntries.sumOf { it.sizeBytes })} 分类清理 >",
-                        valueTint = MaterialTheme.colorScheme.error,
-                        onClick = { showCacheDialog = true }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-
-                    SettingsRow(
-                        title = "权限管理",
-                        subtitle = "通知 · 安装 · 存储",
-                        value = "管理 >",
-                        onClick = onOpenPermissions
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-
-                    SettingsRow(
-                        title = "新手引导",
-                        subtitle = "重看功能介绍",
-                        value = "查看 >",
-                        onClick = onReplayGuide
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-
-                    // 下载加速镜像：紧凑单行入口，点击弹出源选择
-                    // （Python 依赖源已移至 本地运行-依赖 Tab 就近管理）
-                    MirrorPickerRow(
-                        label = "应用更新源",
-                        subtitle = "更新 APK 下载源",
-                        type = com.panel.app.util.MirrorManager.Type.UPDATE,
-                        divider = {}
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-
-                    // 运行卡片动画开关与样式自定义
-                    val animConfig = uiState.runningCardAnim
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showRunningAnimDialog = true }
-                            .padding(vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("运行卡片动画", fontSize = 12.sp)
-                            Text(
-                                if (animConfig.enabled) "运行中任务显示呼吸微光与流光" else "已关闭，仅保留静态高亮",
-                                fontSize = 10.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = animConfig.enabled,
-                            onCheckedChange = { viewModel.updateRunningCardAnim(animConfig.copy(enabled = it)) },
-                            modifier = Modifier.padding(start = 8.dp)
-                        )
-                    }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-
-                    SettingsRow(
-                        title = "动画样式与自定义",
-                        subtitle = "${animConfig.style.label} · ${animConfig.speed.label} · ${(animConfig.intensity * 100).toInt()}%",
-                        value = "自定义 >",
-                        onClick = { showRunningAnimDialog = true }
-                    )
-                }
-            }
-
-            // ==================== 调试 / 更新 / 关于 ====================
-            Text("调试与更新", fontSize = 11.sp, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                    SettingsRow(
-                        title = "调试日志",
-                        subtitle = if (uiState.isDevMode) "点击查看日志" else "开启后可查看",
-                        value = if (uiState.isDevMode) "已开启 >" else "点击开启 >",
+                    FilledTonalButton(
                         onClick = {
-                            if (uiState.isDevMode) onOpenDevLog() else viewModel.toggleDevMode(true)
-                        }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-
-                    SettingsRow(
-                        title = "检查更新",
-                        subtitle = "当前 v${BuildConfig.VERSION_NAME}",
-                        value = if (isCheckingUpdate) null else "检测 >",
-                        onClick = {
-                            if (isCheckingUpdate) return@SettingsRow
+                            if (isCheckingUpdate) return@FilledTonalButton
                             coroutineScope.launch {
                                 isCheckingUpdate = true
                                 val res = AppUpdateManager.checkForUpdate()
@@ -260,21 +176,156 @@ fun OtherSettingsScreen(
                                 }
                             }
                         },
-                        trailing = {
-                            if (isCheckingUpdate) {
-                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        if (isCheckingUpdate) {
+                            CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(if (isCheckingUpdate) "检测中" else "检查更新", fontSize = 11.sp)
+                    }
+                }
+            }
+
+            // ==================== 外观与动效 ====================
+            SettingsGroupHeader("外观与动效")
+            SettingsGroupCard {
+                SettingsSwitchRow(
+                    icon = Icons.Default.AutoAwesome,
+                    iconTint = MaterialTheme.colorScheme.primary,
+                    title = "运行卡片动画",
+                    subtitle = if (animConfig.enabled) "运行中任务显示呼吸微光与流光" else "已关闭，仅保留静态高亮",
+                    checked = animConfig.enabled,
+                    onCheckedChange = { viewModel.updateRunningCardAnim(animConfig.copy(enabled = it)) },
+                    onRowClick = { showRunningAnimDialog = true }
+                )
+                GroupRowDivider()
+                SettingsRow(
+                    icon = Icons.Default.Tune,
+                    iconTint = MaterialTheme.colorScheme.secondary,
+                    title = "动画样式与自定义",
+                    subtitle = "${animConfig.style.label} · ${animConfig.speed.label}",
+                    value = "${(animConfig.intensity * 100).toInt()}%",
+                    onClick = { showRunningAnimDialog = true }
+                )
+            }
+
+            // ==================== 网络与安全 ====================
+            SettingsGroupHeader("网络与安全")
+            SettingsGroupCard {
+                SettingsRow(
+                    icon = Icons.Default.Timer,
+                    iconTint = MaterialTheme.colorScheme.primary,
+                    title = "网络超时",
+                    subtitle = "面板请求等待上限",
+                    value = "${selectedTimeout}s",
+                    onClick = { showTimeoutDialog = true }
+                )
+                GroupRowDivider()
+                SettingsSwitchRow(
+                    icon = Icons.Default.VerifiedUser,
+                    iconTint = MaterialTheme.colorScheme.tertiary,
+                    title = "信任自签名证书",
+                    subtitle = if (uiState.allowInsecureTls) "已开启，适配局域网自签名 HTTPS" else "已关闭，仅接受系统信任的证书",
+                    checked = uiState.allowInsecureTls,
+                    onCheckedChange = { viewModel.setAllowInsecureTls(it) }
+                )
+                GroupRowDivider()
+                // 下载加速镜像：紧凑单行入口，点击弹出源选择
+                // （Python 依赖源已移至 本地运行-依赖 Tab 就近管理）
+                MirrorPickerRow(
+                    label = "应用更新源",
+                    subtitle = "更新 APK 下载镜像",
+                    type = com.panel.app.util.MirrorManager.Type.UPDATE,
+                    divider = {},
+                    leadingIcon = Icons.Default.Speed,
+                    iconTint = MaterialTheme.colorScheme.secondary
+                )
+            }
+
+            // ==================== 存储与权限 ====================
+            SettingsGroupHeader("存储与权限")
+            SettingsGroupCard {
+                SettingsRow(
+                    icon = Icons.Default.CleaningServices,
+                    iconTint = MaterialTheme.colorScheme.error,
+                    title = "清除缓存",
+                    subtitle = "安装包 · 快照 · 临时文件",
+                    value = formatBytes(totalCacheBytes),
+                    valueTint = MaterialTheme.colorScheme.error,
+                    onClick = { showCacheDialog = true }
+                )
+                GroupRowDivider()
+                SettingsRow(
+                    icon = Icons.Default.AdminPanelSettings,
+                    iconTint = MaterialTheme.colorScheme.primary,
+                    title = "权限管理",
+                    subtitle = "通知 · 安装 · 存储",
+                    value = "管理",
+                    onClick = onOpenPermissions
+                )
+            }
+
+            // ==================== 调试与关于 ====================
+            SettingsGroupHeader("调试与关于")
+            SettingsGroupCard {
+                SettingsRow(
+                    icon = Icons.Default.BugReport,
+                    iconTint = if (uiState.isDevMode) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    title = "调试日志",
+                    subtitle = if (uiState.isDevMode) "点击查看网络与运行日志" else "开启后可抓包与排错",
+                    value = if (uiState.isDevMode) "已开启" else "未开启",
+                    valueTint = if (uiState.isDevMode) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    onClick = {
+                        if (uiState.isDevMode) onOpenDevLog() else viewModel.toggleDevMode(true)
+                    }
+                )
+                GroupRowDivider()
+                SettingsRow(
+                    icon = Icons.Default.SystemUpdate,
+                    iconTint = MaterialTheme.colorScheme.primary,
+                    title = "检查更新",
+                    subtitle = "当前 v${BuildConfig.VERSION_NAME}",
+                    value = if (isCheckingUpdate) null else "检测",
+                    onClick = {
+                        if (isCheckingUpdate) return@SettingsRow
+                        coroutineScope.launch {
+                            isCheckingUpdate = true
+                            val res = AppUpdateManager.checkForUpdate()
+                            isCheckingUpdate = false
+                            res.onSuccess { info ->
+                                updateInfo = info
+                                showUpdateDialog = true
+                            }.onFailure { err ->
+                                Toast.makeText(context, err.message ?: "检查更新失败", Toast.LENGTH_SHORT).show()
                             }
                         }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-
-                    SettingsRow(
-                        title = "关于烛龙",
-                        subtitle = "版本与功能说明",
-                        value = "详情 >",
-                        onClick = { showAboutDialog = true }
-                    )
-                }
+                    },
+                    trailing = {
+                        if (isCheckingUpdate) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        }
+                    }
+                )
+                GroupRowDivider()
+                SettingsRow(
+                    icon = Icons.Default.Explore,
+                    iconTint = MaterialTheme.colorScheme.tertiary,
+                    title = "新手引导",
+                    subtitle = "重看核心功能介绍",
+                    value = "查看",
+                    onClick = onReplayGuide
+                )
+                GroupRowDivider()
+                SettingsRow(
+                    icon = Icons.Default.Info,
+                    iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    title = "关于烛龙",
+                    subtitle = "版本信息与功能说明",
+                    value = "详情",
+                    onClick = { showAboutDialog = true }
+                )
             }
         }
     }
@@ -356,13 +407,32 @@ fun OtherSettingsScreen(
 
     // 关于弹窗
     if (showAboutDialog) {
+        val isFullEdition = BuildConfig.FLAVOR == "full"
+        val editionName = if (isFullEdition) "完整版" else "精简版"
         AlertDialog(
             onDismissRequest = { showAboutDialog = false },
             title = { Text("关于烛龙", fontSize = 15.sp) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("版本: v${BuildConfig.VERSION_NAME} (正式版)", fontSize = 12.sp, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "版本: v${BuildConfig.VERSION_NAME} · $editionName",
+                        fontSize = 12.sp,
+                        style = MaterialTheme.typography.titleSmall
+                    )
                     Text("全面适配青龙面板 (v2.10 - v2.20.2) 与白虎面板。支持定时任务多状态联动、代码语法高亮与行号、Git 订阅同步、多模式环境变量解析与还原、配置文件树浏览及依赖包状态监控。", fontSize = 11.sp)
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                        modifier = Modifier.padding(vertical = 2.dp)
+                    )
+                    Text(
+                        text = if (isFullEdition) {
+                            "当前版本：完整版\n包含远程面板管理 + 设备内本地脚本引擎（JS / Python 运行、依赖管理、本地定时）。"
+                        } else {
+                            "当前版本：精简版\n包含远程面板管理，不含本地脚本引擎；本地脚本相关入口不会显示。"
+                        },
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             },
             confirmButton = {
@@ -605,13 +675,54 @@ private fun RunningAnimCustomizeDialog(
     )
 }
 
-/** 设置分组行：标题 + 副标题居左，当前值/动作居右 */
+/** 分组标题 */
+@Composable
+private fun SettingsGroupHeader(title: String) {
+    Text(
+        text = title,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(horizontal = 4.dp)
+    )
+}
+
+/** 分组卡片容器：带微投影与细腻描边，替代扁平纯色框 */
+@Composable
+private fun SettingsGroupCard(content: @Composable ColumnScope.() -> Unit) {
+    ElevatedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 1.5.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            content = content
+        )
+    }
+}
+
+@Composable
+private fun GroupRowDivider() {
+    HorizontalDivider(
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
+        modifier = Modifier.padding(start = 40.dp)
+    )
+}
+
+/** 设置分组行：图标徽章 + 标题/副标题居左，状态胶囊 + 箭头居右 */
 @Composable
 private fun SettingsRow(
+    icon: ImageVector,
+    iconTint: Color = MaterialTheme.colorScheme.primary,
     title: String,
     subtitle: String,
     value: String?,
-    valueTint: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.primary,
+    valueTint: Color = MaterialTheme.colorScheme.primary,
     onClick: () -> Unit,
     trailing: @Composable (() -> Unit)? = null
 ) {
@@ -625,17 +736,96 @@ private fun SettingsRow(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.weight(1f)
         ) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = iconTint.copy(alpha = 0.12f),
+                modifier = Modifier.size(30.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(16.dp))
+                }
+            }
             Column {
-                Text(title, fontSize = 12.sp)
+                Text(title, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                 Text(subtitle, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        value?.let {
-            Text(it, fontSize = 11.sp, color = valueTint)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            value?.let {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = valueTint.copy(alpha = 0.1f)
+                ) {
+                    Text(
+                        text = it,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = valueTint,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            trailing?.invoke()
+            if (trailing == null) {
+                Icon(
+                    Icons.Default.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    modifier = Modifier.size(16.dp)
+                )
+            }
         }
-        trailing?.invoke()
+    }
+}
+
+/** 带开关的设置行：图标徽章 + 标题/副标题 + Switch */
+@Composable
+private fun SettingsSwitchRow(
+    icon: ImageVector,
+    iconTint: Color = MaterialTheme.colorScheme.primary,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    onRowClick: (() -> Unit)? = null
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (onRowClick != null) Modifier.clickable { onRowClick() } else Modifier)
+            .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = iconTint.copy(alpha = 0.12f),
+                modifier = Modifier.size(30.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(16.dp))
+                }
+            }
+            Column {
+                Text(title, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                Text(subtitle, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.padding(start = 8.dp)
+        )
     }
 }

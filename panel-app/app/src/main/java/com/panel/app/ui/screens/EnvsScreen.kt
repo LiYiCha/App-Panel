@@ -43,6 +43,8 @@ import com.google.gson.Gson
 import com.panel.app.ui.components.SearchPillField
 import com.panel.app.ui.components.StatusBadge
 import com.panel.app.ui.components.StatusTone
+import com.panel.app.ui.shared.EnvListItem
+import com.panel.app.ui.shared.EnvListPage
 import okhttp3.OkHttpClient
 import com.panel.app.ui.viewmodel.MainViewModel
 import java.util.concurrent.TimeUnit
@@ -62,16 +64,10 @@ fun EnvsScreen(
     val uiState by viewModel.uiState.collectAsState()
     val envList = uiState.envs
 
-    var searchQuery by remember { mutableStateOf("") }
     var editingEnv by remember { mutableStateOf<UnifiedEnv?>(null) }
     var subItemEditingEnv by remember { mutableStateOf<UnifiedEnv?>(null) }
     var deletingEnv by remember { mutableStateOf<UnifiedEnv?>(null) }
     var exportingEnvIds by remember { mutableStateOf<List<String>?>(null) }
-    var sortedEnvs by remember(envList) { mutableStateOf(envList.toList()) }
-    val lazyListState = rememberLazyListState()
-    var draggingIndex by remember { mutableStateOf<Int?>(null) }
-    var draggingOffset by remember { mutableFloatStateOf(0f) }
-    var initialIndex by remember { mutableIntStateOf(-1) }
 
     val fetchScope = rememberCoroutineScope()
 
@@ -82,206 +78,47 @@ fun EnvsScreen(
         }
     }
 
-    val filteredEnvs = remember(searchQuery, envList) {
-        if (searchQuery.isEmpty()) envList
-        else envList.filter {
-            it.name.contains(searchQuery, ignoreCase = true) ||
-            (it.remarks?.contains(searchQuery, ignoreCase = true) == true) ||
-            it.value.contains(searchQuery, ignoreCase = true)
-        }
-    }
-
-    val selectedEnvs = remember(uiState.envs) { uiState.envs.filter { it.selected } }
-    val allSelected = remember(filteredEnvs, selectedEnvs) { filteredEnvs.isNotEmpty() && filteredEnvs.all { it.selected } }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        // 药丸形搜索框（三页统一组件）
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            SearchPillField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = "搜索变量名称或备注...",
-                modifier = Modifier.weight(1f)
+    val sharedEnvItems = remember(envList) {
+        envList.map { env ->
+            EnvListItem(
+                id = env.id,
+                name = env.name,
+                value = env.value,
+                remarks = env.remarks.orEmpty(),
+                enabled = env.enabled,
+                secret = false,
+                pinned = env.isPinned,
+                selected = env.selected
             )
         }
-
-        // 顶部批量操作栏 (置于顶部，绝不占用主体列表空间)
-        if (uiState.isEnvBatchMode) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = allSelected,
-                            onCheckedChange = { viewModel.selectAllEnvs(it) },
-                            modifier = Modifier.size(28.dp)
-                        )
-                        Text(
-                            text = if (selectedEnvs.isEmpty()) "全选" else "已选 ${selectedEnvs.size}",
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(start = 4.dp)
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        val ids = selectedEnvs.map { it.id }
-                        IconButton(onClick = { viewModel.batchToggleEnvs(ids, true) }, enabled = ids.isNotEmpty(), modifier = Modifier.size(32.dp)) {
-                            Icon(Icons.Default.CheckCircle, contentDescription = "启用", tint = if (ids.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f), modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(onClick = { viewModel.batchToggleEnvs(ids, false) }, enabled = ids.isNotEmpty(), modifier = Modifier.size(32.dp)) {
-                            Icon(Icons.Default.Block, contentDescription = "禁用", tint = if (ids.isNotEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f), modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(onClick = { viewModel.batchDeleteEnvs(ids) }, enabled = ids.isNotEmpty(), modifier = Modifier.size(32.dp)) {
-                            Icon(Icons.Default.Delete, contentDescription = "删除", tint = if (ids.isNotEmpty()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f), modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(
-                            onClick = { exportingEnvIds = ids },
-                            enabled = ids.isNotEmpty(),
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(Icons.Default.Download, contentDescription = "导出 JSON", tint = if (ids.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f), modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-            }
-        }
-
-        Box(modifier = Modifier.weight(1f)) {
-            PullToRefreshBox(
-                isRefreshing = uiState.isLoading,
-                onRefresh = { viewModel.refreshEnvs() },
-                modifier = Modifier.fillMaxSize()
-            ) {
-                if (filteredEnvs.isEmpty()) {
-                    // 空状态必须自己可滚动：PullToRefreshBox 依赖嵌套滚动分发，
-                    // 内容不可滚动时下拉手势产生不了滚动增量，列表为空就刷不动
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(top = 40.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(Icons.Default.DataObject, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(44.dp))
-                            Spacer(Modifier.height(8.dp))
-                            Text(if (searchQuery.isEmpty()) "暂无环境变量，可点击上方新建或智能导入" else "未匹配到相关环境变量", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                } else {
-                    LazyColumn(
-                        state = lazyListState,
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                        contentPadding = PaddingValues(bottom = 16.dp),
-                        modifier = Modifier.fillMaxHeight()
-                    ) {
-                        itemsIndexed(sortedEnvs, key = { _, env -> env.id }) { index, env ->
-                            val isThisDragging = draggingIndex == index
-
-                            val handleModifier = if (!uiState.isEnvBatchMode) {
-                                Modifier.pointerInput(Unit) {
-                                    detectDragGesturesAfterLongPress(
-                                        onDragStart = {
-                                            // 动态取实时索引：pointerInput(Unit) 闭包不随重组更新，
-                                            // 服务端同步后列表重排，若沿用旧闭包捕获的 currentIndex
-                                            // 会出现"长按最后一个，拖动的却是第一个"的错位
-                                            val idx = sortedEnvs.indexOf(env)
-                                            initialIndex = idx
-                                            draggingIndex = idx
-                                            draggingOffset = 0f
-                                        },
-                                        onDrag = { change, dragAmount ->
-                                            change.consume()
-                                            draggingOffset += dragAmount.y
-                                            val currentIdx = draggingIndex ?: return@detectDragGesturesAfterLongPress
-                                            val itemHeight = lazyListState.layoutInfo.visibleItemsInfo
-                                                .firstOrNull { it.index == currentIdx }?.size?.toFloat() ?: 160f
-                                            if (draggingOffset > itemHeight * 0.65f && currentIdx < sortedEnvs.lastIndex) {
-                                                val nextIdx = currentIdx + 1
-                                                val mutable = sortedEnvs.toMutableList()
-                                                java.util.Collections.swap(mutable, currentIdx, nextIdx)
-                                                sortedEnvs = mutable
-                                                draggingIndex = nextIdx
-                                                draggingOffset -= itemHeight
-                                            } else if (draggingOffset < -itemHeight * 0.65f && currentIdx > 0) {
-                                                val prevIdx = currentIdx - 1
-                                                val mutable = sortedEnvs.toMutableList()
-                                                java.util.Collections.swap(mutable, currentIdx, prevIdx)
-                                                sortedEnvs = mutable
-                                                draggingIndex = prevIdx
-                                                draggingOffset += itemHeight
-                                            }
-                                        },
-                                        onDragEnd = {
-                                            val from = initialIndex
-                                            val to = draggingIndex
-                                            draggingIndex = null
-                                            draggingOffset = 0f
-                                            initialIndex = -1
-                                            if (from != -1 && to != null && from != to) {
-                                                val movedEnv = sortedEnvs.getOrNull(to)
-                                                if (movedEnv != null) {
-                                                    viewModel.moveEnvToServer(movedEnv.id, from, to)
-                                                }
-                                            }
-                                        },
-                                        onDragCancel = {
-                                            draggingIndex = null
-                                            draggingOffset = 0f
-                                            initialIndex = -1
-                                        }
-                                    )
-                                }
-                            } else Modifier
-
-                            EnvCard(
-                                env = env,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .zIndex(if (isThisDragging) 10f else 0f)
-                                    .graphicsLayer {
-                                        if (isThisDragging) {
-                                            translationY = draggingOffset
-                                            shadowElevation = 12f
-                                        }
-                                    },
-                                dragModifier = handleModifier,
-                                isBatchMode = uiState.isEnvBatchMode,
-                                onSelect = { viewModel.toggleEnvSelection(env.id) },
-                                onToggleEnable = { newStatus -> viewModel.toggleEnv(env.id, newStatus) },
-                                onCopy = {
-                                    clipboardManager.setText(AnnotatedString(env.value))
-                                    Toast.makeText(context, "全量明文变量已复制到剪贴板！", Toast.LENGTH_SHORT).show()
-                                },
-                                onEdit = { editingEnv = env },
-                                onSubEdit = { subItemEditingEnv = env },
-                                onPin = { viewModel.pinEnv(env.id, !env.isPinned) },
-                                onDelete = { deletingEnv = env },
-                                isDragging = isThisDragging
-                            )
-                        }
-                    }
-                }
-            }
-        }
     }
+    val selectedEnvIds = remember(envList) { envList.filter { it.selected }.map { it.id }.toSet() }
+
+    EnvListPage(
+        items = sharedEnvItems,
+        batchMode = uiState.isEnvBatchMode,
+        selectedIds = selectedEnvIds,
+        onSelect = { viewModel.toggleEnvSelection(it) },
+        onSelectAll = { viewModel.selectAllEnvs(it) },
+        onToggleEnabled = { id, enabled -> viewModel.toggleEnv(id, enabled) },
+        onCopy = { env ->
+            clipboardManager.setText(AnnotatedString(env.value))
+            Toast.makeText(context, "全量明文变量已复制到剪贴板！", Toast.LENGTH_SHORT).show()
+        },
+        onEdit = { env -> editingEnv = envList.find { it.id == env.id } },
+        onSubEdit = { env -> subItemEditingEnv = envList.find { it.id == env.id } },
+        onPin = { env -> envList.find { it.id == env.id }?.let { viewModel.pinEnv(it.id, !it.isPinned) } },
+        onDelete = { env -> deletingEnv = envList.find { it.id == env.id } },
+        onMove = { id, from, to -> viewModel.moveEnvToServer(id, from, to) },
+        isRefreshing = uiState.isLoading,
+        onRefresh = { viewModel.refreshEnvs() },
+        emptyText = "暂无环境变量，可点击上方新建或智能导入",
+        onBatchEnable = { ids -> viewModel.batchToggleEnvs(ids, true) },
+        onBatchDisable = { ids -> viewModel.batchToggleEnvs(ids, false) },
+        onBatchDelete = { ids -> viewModel.batchDeleteEnvs(ids) },
+        onBatchExport = { ids -> exportingEnvIds = ids },
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+    )
 
     // 1. 编辑环境变量 Modal
     editingEnv?.let { targetEnv ->
@@ -302,7 +139,8 @@ fun EnvsScreen(
     // 2. 变量分段/子项拆解修改器 (修复单字段安全保存)
     subItemEditingEnv?.let { targetEnv ->
         SubItemEditorDialog(
-            env = targetEnv,
+            envName = targetEnv.name,
+            value = targetEnv.value,
             onDismiss = { subItemEditingEnv = null },
             onSave = { assembledVal ->
                 val updated = targetEnv.copy(value = assembledVal)
@@ -723,16 +561,17 @@ fun EditEnvDialog(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SubItemEditorDialog(
-    env: UnifiedEnv,
+    envName: String,
+    value: String,
     onDismiss: () -> Unit,
     onSave: (String) -> Unit
 ) {
     val context = LocalContext.current
     // 读取绑定规则（首次读取顺带完成旧配置迁移）；无绑定走自动识别
-    val rule = remember(env.name) { SegRuleStore.ruleFor(context, env.name) }
+    val rule = remember(envName) { SegRuleStore.ruleFor(context, envName) }
     // 账号层分隔：空串 = 不拆账号
     val acctSep = when {
-        rule == null -> if (env.value.contains("\n")) "\n" else ""
+        rule == null -> if (value.contains("\n")) "\n" else ""
         rule.acct == ACCT_NONE -> ""
         rule.acct == ACCT_CUSTOM -> rule.acctCustom.trim()
         else -> rule.acct
@@ -745,13 +584,13 @@ fun SubItemEditorDialog(
     }
 
     // 段数按规则固定：打开时拆一次，后续只改名称/值
-    val split = remember(env.name, rule) {
-        val normalized = env.value.replace("\r\n", "\n")
+    val split = remember(envName, value, rule) {
+        val normalized = value.replace("\r\n", "\n")
         val acctTexts = if (acctSep.isEmpty()) listOf(normalized) else normalized.split(acctSep)
         // 每账号的段列表用快照状态承载：追加/改值才能触发重组（普通 List 变更不可观察）
         val fieldsList = acctTexts.map { raw ->
             when {
-                fieldSep == null -> UniversalEnvParser.parseSubItems(env.name, raw)
+                fieldSep == null -> UniversalEnvParser.parseSubItems(envName, raw)
                 else -> UniversalEnvParser.parseSubItemsWithSeparator(raw, fieldSep)
             }.toMutableStateList()
         }
@@ -851,7 +690,7 @@ fun SubItemEditorDialog(
                     onClick = {
                         val acctTexts = accounts.mapIndexed { i, fields ->
                             if (fieldSep == null) {
-                                UniversalEnvParser.assembleSubItems(env.name, fields, origAcctTexts.getOrElse(i) { "" })
+                                UniversalEnvParser.assembleSubItems(envName, fields, origAcctTexts.getOrElse(i) { "" })
                             } else {
                                 UniversalEnvParser.assembleSubItemsWithSeparator(fields, fieldSep, origAcctTexts.getOrElse(i) { "" })
                             }

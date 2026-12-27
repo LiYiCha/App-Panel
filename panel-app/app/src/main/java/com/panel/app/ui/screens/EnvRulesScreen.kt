@@ -22,25 +22,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.panel.app.ui.viewmodel.MainViewModel
 import kotlinx.coroutines.launch
 
-/** 分段规则管理页：规则一等公民（新建/编辑/绑定变量/删除），拆分入口在变量卡「分段」 */
+/**
+ * 分段规则管理页：规则一等公民（新建/编辑/绑定变量/删除），拆分入口在变量卡「分段」。
+ * 变量名由调用方传入（远程读面板变量、本地读本地变量），与数据源解耦。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EnvRulesScreen(
-    viewModel: MainViewModel,
+    envNames: List<String>,
     onBack: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val uiState by viewModel.uiState.collectAsState()
     var refreshKey by remember { mutableIntStateOf(0) }
     // 所有读取统一走 SegRuleStore（内部完成旧 seg_* 格式的幂等迁移）
     val rules = remember(refreshKey) { SegRuleStore.loadRules(context) }
     val bindings = remember(refreshKey) { SegRuleStore.loadBindings(context) }
-    val envNames = remember(uiState.envs) {
-        uiState.envs.map { it.name }.distinct().filter { it.isNotBlank() }
-    }
 
     var editingRule by remember { mutableStateOf<SegRule?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -127,6 +125,19 @@ fun EnvRulesScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     contentPadding = PaddingValues(bottom = 8.dp)
                 ) {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
+                        ) {
+                            Text(
+                                "未绑定规则的变量仍会按「自动识别」拆分；绑定规则后改为按该规则拆分。",
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
                     items(rules, key = { it.id }) { rule ->
                         RuleCard(
                             rule = rule,
@@ -268,7 +279,7 @@ private fun RuleCard(
                 color = if (bindingCount > 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
             ) {
                 Text(
-                    text = if (bindingCount > 0) "绑定 $bindingCount" else "未绑定",
+                    text = if (bindingCount > 0) "绑定 $bindingCount" else "未绑定 · 自动识别",
                     fontSize = 10.sp,
                     color = if (bindingCount > 0) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)

@@ -7,17 +7,28 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -32,6 +43,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.panel.app.data.logger.AppLogger
 import com.panel.app.data.model.PanelType
 import com.panel.app.script.LocalScriptFeature
 import com.panel.app.ui.screens.*
@@ -86,6 +98,38 @@ class MainActivity : ComponentActivity() {
 
 private var lastNavTimestamp = 0L
 
+/** 导航路由 → 调试控制台里展示的页面名 */
+private fun routeDisplayName(route: String): String = when {
+    route == "main_flow" -> "主界面"
+    route.startsWith("login_logs") -> "登录日志"
+    route.startsWith("login") -> "登录"
+    route.startsWith("guide") -> "引导"
+    route.startsWith("panel_manager") -> "面板管理"
+    route.startsWith("task_detail") -> "任务详情"
+    route.startsWith("log_viewer") -> "执行日志"
+    route.startsWith("execution_history") -> "执行历史"
+    route.startsWith("standalone_editor") -> "脚本编辑器"
+    route.startsWith("standalone_deps") -> "依赖管理"
+    route.startsWith("create_script") -> "新建脚本"
+    route.startsWith("local_mode") -> "本地模式"
+    route.startsWith("local_task") -> "本地任务"
+    route.startsWith("local_editor") -> "本地编辑器"
+    route.startsWith("local_console") -> "本地运行日志"
+    route == "dashboard" -> "仪表盘"
+    route == "backup_restore" -> "备份恢复"
+    route == "env_rules" -> "环境变量规则"
+    route == "server_logs" -> "服务端日志"
+    route == "login_logs" -> "登录日志"
+    route == "developer_console" -> "调试控制台"
+    route == "baihu_apps" -> "应用管理"
+    route == "system_settings" -> "系统设置"
+    route == "other_settings" -> "其他设置"
+    route == "lan_receiver" -> "局域网接收"
+    route == "app_permissions" -> "权限管理"
+    route == "subscriptions" -> "订阅管理"
+    else -> route
+}
+
 fun NavController.safeNavigate(route: String, builder: (NavOptionsBuilder.() -> Unit)? = null) {
     val now = android.os.SystemClock.uptimeMillis()
     if (now - lastNavTimestamp < 350L) return
@@ -118,6 +162,14 @@ private fun AppNavHost(
 
     val hasLoggedInPanel = uiState.panels.any {
         !it.token.isNullOrEmpty() || (!it.username.isNullOrEmpty() && !it.password.isNullOrEmpty())
+    }
+
+    // 本地模式切回远程：已登录进主流程，未登录直接去登录页
+    fun navigateToRemoteMode() {
+        navController.navigate(if (hasLoggedInPanel) "main_flow" else "login") {
+            popUpTo(0) { inclusive = true }
+            launchSingleTop = true
+        }
     }
 
     LaunchedEffect(uiState.isDatabaseReady, hasLoggedInPanel) {
@@ -169,21 +221,41 @@ private fun AppNavHost(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val isMainRoute = backStackEntry?.destination?.route == "main_flow"
 
-    // 全局提示队列：状态里的消息先入队并立即清空，由独立协程逐条展示，
-    // 避免上一条 Snackbar 未结束时被新消息取消。
-    val messageQueue = remember { Channel<String>(Channel.UNLIMITED) }
+    // 调试控制台：页面进入即创建「操作链路」，页面数据加载请求会归入该链路
+    LaunchedEffect(backStackEntry?.id) {
+        val route = backStackEntry?.destination?.route ?: return@LaunchedEffect
+        AppLogger.onScreenChanged(routeDisplayName(route), route)
+    }
+
+    // 全局提示队列：相同文案去重合并（正在展示或已排队则忽略），由独立协程逐条展示，
+    // 避免上一条 Snackbar 未结束时被新消息取消或连续弹多条重复提示。
+    val queueLock = remember { Any() }
+    val pendingMessages = remember { ArrayDeque<String>() }
+    val wakeSignal = remember { Channel<Unit>(Channel.CONFLATED) }
     LaunchedEffect(uiState.toastMessage) {
         val message = uiState.toastMessage ?: return@LaunchedEffect
-        messageQueue.trySend(message)
+        val isDuplicate = synchronized(queueLock) {
+            snackbarHostState.currentSnackbarData?.visuals?.message == message ||
+                pendingMessages.contains(message)
+        }
+        if (!isDuplicate) {
+            synchronized(queueLock) { pendingMessages.addLast(message) }
+            wakeSignal.trySend(Unit)
+        }
         viewModel.clearToast(message)
     }
     LaunchedEffect(Unit) {
-        for (message in messageQueue) {
-            snackbarHostState.showSnackbar(
-                message = message,
-                withDismissAction = true,
-                duration = SnackbarDuration.Short
-            )
+        for (ignored in wakeSignal) {
+            while (true) {
+                val next = synchronized(queueLock) {
+                    if (pendingMessages.isEmpty()) null else pendingMessages.removeFirst()
+                } ?: break
+                snackbarHostState.showSnackbar(
+                    message = next,
+                    withDismissAction = true,
+                    duration = SnackbarDuration.Short
+                )
+            }
         }
     }
 
@@ -298,18 +370,12 @@ private fun AppNavHost(
                 onOpenAppsScreen = { navController.safeNavigate("baihu_apps") },
                 onOpenLocalScriptsScreen = {
                     // standard 变体未启用本地脚本，入口不响应
-                    if (localScriptFeature.enabled) navController.safeNavigate("local_center")
+                    localScriptFeature.localModeRoute?.let { navController.safeNavigate(it) }
                 },
+                onOpenLanReceiverScreen = { navController.safeNavigate("lan_receiver") },
                 onOpenOtherSettingsScreen = { navController.safeNavigate("other_settings") },
                 onOpenEnvRules = { navController.safeNavigate("env_rules") },
                 localScriptEnabled = localScriptFeature.enabled,
-                localScriptFeature = localScriptFeature,
-                onOpenLocalEditor = { name ->
-                    navController.safeNavigate("local_editor/${Uri.encode(name)}")
-                },
-                onOpenLocalConsole = { runId ->
-                    navController.safeNavigate("local_console/$runId")
-                },
                 onNavigateToCreateScript = { navController.safeNavigate("create_script") }
             )
         }
@@ -373,7 +439,10 @@ private fun AppNavHost(
                 slideInHorizontally(initialOffsetX = { it / 3 }) + fadeIn(animationSpec = tween(200))
             }
         ) {
-            EnvRulesScreen(viewModel = viewModel, onBack = { safePopBack() })
+            EnvRulesScreen(
+                envNames = uiState.envs.map { it.name }.distinct().filter { it.isNotBlank() },
+                onBack = { safePopBack() }
+            )
         }
 
         composable("server_logs") {
@@ -479,7 +548,9 @@ private fun AppNavHost(
                     viewModel.readScript(scriptName) { content -> scriptContent = content }
                 },
                 viewModel = viewModel,
-                onSave = { updatedContent -> viewModel.saveScript(scriptName, updatedContent) },
+                onSave = { updatedContent, done ->
+                    viewModel.saveScript(scriptName, updatedContent, done)
+                },
                 onAddToTask = { name, command, schedule -> viewModel.createTask(name, command, schedule) },
                 onBack = { safePopBack() }
             )
@@ -493,7 +564,16 @@ private fun AppNavHost(
         localScriptFeature.installRoutes(
             nav = this,
             openRoute = { route -> navController.safeNavigate(route) },
-            popBack = { safePopBack() }
+            popBack = { safePopBack() },
+            switchToRemote = { navigateToRemoteMode() },
+            onToggleTheme = { viewModel.toggleTheme() },
+            onOpenBackup = { navController.safeNavigate("backup_restore") },
+            onOpenOtherSettings = { navController.safeNavigate("other_settings") },
+            onOpenDevConsole = {
+                viewModel.ensureDevModeEnabled()
+                navController.safeNavigate("developer_console")
+            },
+            onOpenPermissions = { navController.safeNavigate("app_permissions") }
         )
 
         composable("system_settings") {
@@ -516,6 +596,13 @@ private fun AppNavHost(
             )
         }
 
+        composable("lan_receiver") {
+            LanReceiverScreen(
+                localScriptFeature = localScriptFeature,
+                onBack = { safePopBack() }
+            )
+        }
+
         composable("app_permissions") {
             AppPermissionsScreen(onBack = { safePopBack() })
         }
@@ -533,6 +620,63 @@ private fun AppNavHost(
             .padding(horizontal = 16.dp)
             .navigationBarsPadding()
             .padding(bottom = if (isMainRoute) 84.dp else 8.dp)
-    )
+    ) { snackbarData ->
+        // Material3 默认 Snackbar 在深色模式下使用 inverseSurface（浅白底），显式适配深色高对比样式；
+        // 同时支持上下滑动手势快速关闭提示条
+        val isDark = uiState.isDarkTheme
+        val density = LocalDensity.current
+        val dismissThresholdPx = with(density) { 36.dp.toPx() }
+        var dragOffsetY by remember(snackbarData) { mutableFloatStateOf(0f) }
+        var isDragging by remember(snackbarData) { mutableStateOf(false) }
+        val animatedOffsetY by androidx.compose.animation.core.animateFloatAsState(
+            targetValue = if (isDragging) dragOffsetY else 0f,
+            label = "snackbar_drag_y"
+        )
+        val effectiveY = if (isDragging) dragOffsetY else animatedOffsetY
+        val dragAlpha = (1f - (abs(effectiveY) / (dismissThresholdPx * 1.6f))).coerceIn(0.25f, 1f)
+
+        Snackbar(
+            snackbarData = snackbarData,
+            shape = RoundedCornerShape(10.dp),
+            containerColor = if (isDark) MaterialTheme.colorScheme.surfaceContainerHighest else Color(0xFF2A302D),
+            contentColor = if (isDark) MaterialTheme.colorScheme.onSurface else Color(0xFFF2F5F1),
+            actionColor = MaterialTheme.colorScheme.primary,
+            actionContentColor = MaterialTheme.colorScheme.primary,
+            dismissActionContentColor = if (isDark) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFFB8C4BE),
+            modifier = Modifier
+                .offset { IntOffset(0, effectiveY.roundToInt()) }
+                .graphicsLayer { alpha = dragAlpha }
+                .pointerInput(snackbarData) {
+                    detectVerticalDragGestures(
+                        onDragStart = { isDragging = true },
+                        onDragEnd = {
+                            isDragging = false
+                            if (abs(dragOffsetY) >= dismissThresholdPx) {
+                                snackbarData.dismiss()
+                            } else {
+                                dragOffsetY = 0f
+                            }
+                        },
+                        onDragCancel = {
+                            isDragging = false
+                            dragOffsetY = 0f
+                        },
+                        onVerticalDrag = { change, dragAmount ->
+                            change.consume()
+                            dragOffsetY += dragAmount
+                        }
+                    )
+                }
+                .then(
+                    if (isDark) {
+                        Modifier.border(
+                            width = 1.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                    } else Modifier
+                )
+        )
+    }
     }
 }

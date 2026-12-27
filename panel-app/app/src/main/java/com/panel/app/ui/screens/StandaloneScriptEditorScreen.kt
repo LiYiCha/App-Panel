@@ -1,13 +1,5 @@
 package com.panel.app.ui.screens
 
-import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.text.selection.DisableSelection
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.positionChanged
-
 import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
@@ -19,34 +11,36 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.core.content.FileProvider
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.panel.app.ui.components.ActionButtonSmall
-import com.panel.app.ui.components.CodeSyntaxVisualTransformation
+import com.panel.app.ui.components.CodeSearchBar
+import com.panel.app.ui.components.SORA_MAX_SYNTAX_CHARS
+import com.panel.app.ui.components.SoraCodeEditor
+import com.panel.app.ui.components.SoraEditorHandle
+import com.panel.app.ui.components.isDarkSurface
 import com.panel.app.ui.viewmodel.MainViewModel
 import com.panel.app.util.CronExpressionDescriber
 import kotlinx.coroutines.Dispatchers
@@ -54,7 +48,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-@OptIn(ExperimentalMaterial3Api::class)
+/** 编辑模式硬上限：超过后只允许查看，避免 TextField 全量布局导致 OOM */
+private const val MAX_EDITABLE_CHARS = 2 * 1024 * 1024
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun StandaloneScriptEditorScreen(
     scriptName: String,
@@ -64,16 +61,13 @@ fun StandaloneScriptEditorScreen(
     isSaving: Boolean = false,
     onRetry: (() -> Unit)? = null,
     viewModel: MainViewModel? = null,
-    onSave: ((String) -> Unit)? = null,
+    onSave: ((String, (Boolean, String) -> Unit) -> Unit)? = null,
     onAddToTask: ((name: String, command: String, schedule: String) -> Unit)? = null,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-
-    BackHandler {
-        onBack()
-    }
+    val viewerPrefs = remember { context.getSharedPreferences("script_viewer_prefs", Context.MODE_PRIVATE) }
 
     var searchQuery by remember { mutableStateOf("") }
     var fontSizeSp by remember { mutableFloatStateOf(12f) }
@@ -83,6 +77,11 @@ fun StandaloneScriptEditorScreen(
     var showLargeFileEditWarning by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
     var pendingSaveContent by remember { mutableStateOf<String?>(null) }
+    var autoWrap by rememberSaveable {
+        mutableStateOf(viewerPrefs.getBoolean("auto_wrap", true))
+    }
+    var lastSavedCode by remember { mutableStateOf(initialContent) }
+    var showExitConfirm by remember { mutableStateOf(false) }
 
     // Android 9 及以下无分区存储，写公共下载目录需要存储权限；
     // 改为系统“另存为”对话框，免权限且用户仍可保存到下载目录。
@@ -104,75 +103,71 @@ fun StandaloneScriptEditorScreen(
         }
     }
 
-    // 使用 TextFieldValue 保留选区和光标状态，杜绝纯 String 重组时光标被置零的问题
-    var textFieldValue by remember(initialContent) {
-        mutableStateOf(TextFieldValue(initialContent))
-    }
+    // 外部加载内容；编辑中的真实内容通过 Sora 句柄按需读取，避免持续镜像大文本
+    var codeText by remember { mutableStateOf(initialContent) }
+    var editorHandle by remember { mutableStateOf<SoraEditorHandle?>(null) }
+    var searchMatchCount by remember { mutableIntStateOf(0) }
+    var searchMatchIndex by remember { mutableIntStateOf(-1) }
 
     LaunchedEffect(initialContent) {
-        if (initialContent.isNotEmpty() && textFieldValue.text != initialContent) {
-            textFieldValue = TextFieldValue(initialContent)
+        if (initialContent.isNotEmpty() && initialContent != codeText) {
+            codeText = initialContent
+            lastSavedCode = initialContent
         }
     }
 
-    val codeText = textFieldValue.text
+    fun currentCode(): String {
+        val live = editorHandle?.currentText()
+        return if (!live.isNullOrEmpty()) live else codeText
+    }
+
     val isLargeFile = remember(codeText) { codeText.length > 256 * 1024 }
+    val isTooLargeToEdit = remember(codeText) { codeText.length > MAX_EDITABLE_CHARS }
+    val totalLines = remember(codeText) {
+        if (codeText.isEmpty()) 1 else codeText.count { it == '\n' } + 1
+    }
 
-    // 高效计算行偏移表（仅保存 \n 坐标，占用极少内存，例如 20 万行仅占 800KB IntArray）
-    val lineOffsets = remember(codeText) {
-        if (codeText.isEmpty()) intArrayOf()
-        else {
-            val list = java.util.ArrayList<Int>(minOf(codeText.length / 40, 250_000))
-            var idx = 0
-            while (idx < codeText.length) {
-                val nl = codeText.indexOf('\n', idx)
-                if (nl == -1) break
-                list.add(nl)
-                idx = nl + 1
+    fun hasUnsavedChanges(): Boolean = isEditable && currentCode() != lastSavedCode
+
+    fun saveContent(content: String, onSuccess: (() -> Unit)? = null) {
+        val save = onSave
+        if (save == null) {
+            Toast.makeText(context, "当前页面不支持保存", Toast.LENGTH_SHORT).show()
+            return
+        }
+        save(content) { ok, message ->
+            if (ok) {
+                lastSavedCode = content
+                isEditable = false
+                onSuccess?.invoke()
+            } else {
+                Toast.makeText(
+                    context,
+                    "保存失败：${message.ifBlank { "未知错误" }}",
+                    Toast.LENGTH_LONG
+                ).show()
             }
-            val arr = IntArray(list.size)
-            for (i in list.indices) arr[i] = list[i]
-            arr
         }
     }
 
-    val totalLines = remember(codeText, lineOffsets) {
-        if (codeText.isEmpty()) 1 else lineOffsets.size + 1
-    }
-
-    val lazyListState = rememberLazyListState()
-
-    // 计算搜索匹配项的所有起始下标（限制最多 500 个匹配，避免单字符在大文件中消耗过多内存）
-    val searchMatches = remember(codeText, searchQuery) {
-        if (searchQuery.isBlank() || (searchQuery.length < 2 && codeText.length > 256 * 1024)) emptyList<Int>()
-        else {
-            val list = mutableListOf<Int>()
-            var idx = 0
-            while (idx < codeText.length && list.size < 500) {
-                val found = codeText.indexOf(searchQuery, idx, ignoreCase = true)
-                if (found == -1) break
-                list.add(found)
-                idx = found + maxOf(searchQuery.length, 1)
-            }
-            list
+    /** 退出统一入口：有改动或仍处于编辑模式时先弹二次确认，避免误触丢失编辑 */
+    fun requestExit() {
+        if (hasUnsavedChanges() || isEditable) {
+            showExitConfirm = true
+        } else {
+            onBack()
         }
     }
-    var currentMatchIndex by remember(searchMatches) { mutableStateOf(0) }
 
-    // 当匹配项变化时重置/限制下标
-    LaunchedEffect(searchMatches) {
-        if (currentMatchIndex >= searchMatches.size) {
-            currentMatchIndex = 0
-        }
-    }
+    BackHandler { requestExit() }
 
     val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
 
     fun downloadScript() {
-        if (codeText.isEmpty()) return
+        val content = currentCode()
+        if (content.isEmpty()) return
         val fileName = scriptName.substringAfterLast('/')
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val content = codeText
             coroutineScope.launch {
                 val result = withContext(Dispatchers.IO) {
                     runCatching { saveScriptToDownloads(context, fileName, content) }
@@ -184,15 +179,15 @@ fun StandaloneScriptEditorScreen(
                 }
             }
         } else {
-            pendingSaveContent = codeText
+            pendingSaveContent = content
             createDocLauncher.launch(fileName)
         }
     }
 
     fun shareScript() {
-        if (codeText.isEmpty()) return
+        val content = currentCode()
+        if (content.isEmpty()) return
         val fileName = scriptName.substringAfterLast('/')
-        val content = codeText
         coroutineScope.launch {
             val uriResult = withContext(Dispatchers.IO) {
                 runCatching {
@@ -221,18 +216,7 @@ fun StandaloneScriptEditorScreen(
         }
     }
 
-    val isDark = MaterialTheme.colorScheme.surface.let {
-        (it.red * 0.299 + it.green * 0.587 + it.blue * 0.114) < 0.5
-    }
-
-    // 大脚本不做逐字符语法转换，避免 80KB 以上内容进入 TextField 时卡顿。
-    val useSyntaxHighlight = codeText.length <= 64 * 1024
-    val syntaxTransformation = remember(scriptName, isDark, searchQuery, currentMatchIndex, searchMatches.size, useSyntaxHighlight) {
-        if (useSyntaxHighlight) CodeSyntaxVisualTransformation(
-            extension = scriptName, isDark = isDark, searchQuery = searchQuery,
-            activeMatchIndex = if (searchMatches.isNotEmpty()) currentMatchIndex else -1
-        ) else androidx.compose.ui.text.input.VisualTransformation.None
-    }
+    val isDark = isDarkSurface(MaterialTheme.colorScheme.surface)
 
     Scaffold(
         topBar = {
@@ -241,41 +225,44 @@ fun StandaloneScriptEditorScreen(
                 title = {
                     Text(
                         text = scriptName.substringAfterLast('/'),
+                        modifier = Modifier.basicMarquee(
+                            initialDelayMillis = 1500,
+                            velocity = 24.dp
+                        ),
                         fontSize = 14.sp,
                         style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
+                    IconButton(
+                        onClick = { requestExit() },
+                        modifier = Modifier.size(36.dp)
+                    ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", modifier = Modifier.size(18.dp))
                     }
                 },
                 actions = {
-                    // 顶栏统一使用 ActionButtonSmall（图标 + 9sp 标签），不再混用 IconButton/Button
-                    ActionButtonSmall(
-                        icon = Icons.Default.AddAlarm,
-                        label = "定时",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        onClick = { showAddToTaskDialog = true }
-                    )
-                    ActionButtonSmall(
+                    // 图标动作保持紧凑，把顶栏宽度尽量留给文件名
+                    CompactEditorAction(
                         icon = Icons.Default.ContentCopy,
                         label = "复制",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         onClick = {
-                            clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(codeText))
+                            clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(currentCode()))
                             Toast.makeText(context, "已复制全部内容", Toast.LENGTH_SHORT).show()
                         }
                     )
-                    ActionButtonSmall(
+                    CompactEditorAction(
                         icon = Icons.Default.Search,
                         label = "搜索",
                         tint = if (showSearchBar) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         onClick = { showSearchBar = !showSearchBar }
                     )
                     Box {
-                        ActionButtonSmall(
+                        CompactEditorAction(
                             icon = Icons.Default.MoreVert,
                             label = "更多",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -285,6 +272,17 @@ fun StandaloneScriptEditorScreen(
                             expanded = showMoreMenu,
                             onDismissRequest = { showMoreMenu = false }
                         ) {
+                            DropdownMenuItem(
+                                text = { Text("添加到定时任务", fontSize = 12.sp) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.AddAlarm, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    showMoreMenu = false
+                                    showAddToTaskDialog = true
+                                }
+                            )
+                            HorizontalDivider()
                             DropdownMenuItem(
                                 text = { Text("字号减小", fontSize = 12.sp) },
                                 onClick = {
@@ -299,13 +297,21 @@ fun StandaloneScriptEditorScreen(
                                     showMoreMenu = false
                                 }
                             )
+                            DropdownMenuItem(
+                                text = { Text("自动换行：${if (autoWrap) "开" else "关"}", fontSize = 12.sp) },
+                                onClick = {
+                                    autoWrap = !autoWrap
+                                    viewerPrefs.edit().putBoolean("auto_wrap", autoWrap).apply()
+                                    showMoreMenu = false
+                                }
+                            )
                             HorizontalDivider()
                             DropdownMenuItem(
-                                text = { Text("下载到下载目录", fontSize = 12.sp) },
+                                text = { Text("下载", fontSize = 12.sp) },
                                 leadingIcon = {
                                     Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                                 },
-                                enabled = codeText.isNotEmpty(),
+                                enabled = codeText.isNotEmpty() || editorHandle != null,
                                 onClick = {
                                     showMoreMenu = false
                                     downloadScript()
@@ -316,7 +322,7 @@ fun StandaloneScriptEditorScreen(
                                 leadingIcon = {
                                     Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                                 },
-                                enabled = codeText.isNotEmpty(),
+                                enabled = codeText.isNotEmpty() || editorHandle != null,
                                 onClick = {
                                     showMoreMenu = false
                                     shareScript()
@@ -324,26 +330,37 @@ fun StandaloneScriptEditorScreen(
                             )
                         }
                     }
-                    ActionButtonSmall(
-                        icon = if (isEditable || isSaving) Icons.Default.Save else Icons.Default.Edit,
-                        label = when {
-                            isSaving -> "保存中"
-                            isEditable -> "保存"
-                            else -> "编辑"
-                        },
-                        tint = MaterialTheme.colorScheme.primary,
-                        enabled = !isSaving,
+                    FilledTonalButton(
                         onClick = {
                             if (isEditable) {
-                                onSave?.invoke(codeText)
-                                isEditable = false
+                                saveContent(currentCode())
                             } else if (isLargeFile) {
                                 showLargeFileEditWarning = true
                             } else {
                                 isEditable = true
+                                editorHandle?.requestFocus()
                             }
-                        }
-                    )
+                        },
+                        enabled = !isSaving,
+                        modifier = Modifier.height(30.dp),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isEditable || isSaving) Icons.Default.Save else Icons.Default.Edit,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = when {
+                                isSaving -> "保存中"
+                                isEditable -> "保存"
+                                else -> "编辑"
+                            },
+                            fontSize = 11.sp
+                        )
+                    }
                 }
             )
             }
@@ -372,7 +389,11 @@ fun StandaloneScriptEditorScreen(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "已启用流式浏览 (${String.format("%.2f", codeText.length / (1024f * 1024f))} MB, 共 $totalLines 行)",
+                            text = "已启用流式浏览 (${String.format("%.2f", codeText.length / (1024f * 1024f))} MB, 共 $totalLines 行)" +
+                                buildString {
+                                    if (codeText.length > SORA_MAX_SYNTAX_CHARS) append(" · 大文件纯文本模式")
+                                    if (isTooLargeToEdit) append(" · 超过 2MB 仅支持查看")
+                                },
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onTertiaryContainer
                         )
@@ -380,274 +401,154 @@ fun StandaloneScriptEditorScreen(
                 }
             }
 
-            // 搜索操作栏 (具备高亮匹配计数与前后跳转)
+            // 搜索操作栏：Sora 负责搜索与高亮，这里只做计数和前后跳转
             if (showSearchBar) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                CodeSearchBar(
+                    query = searchQuery,
+                    onQueryChange = {
+                        searchQuery = it
+                        searchMatchCount = 0
+                        searchMatchIndex = -1
+                    },
+                    matchCount = searchMatchCount,
+                    activeIndex = searchMatchIndex.coerceAtLeast(0),
+                    statusText = "",
+                    onPrev = {
+                        editorHandle?.let {
+                            searchMatchIndex = it.previousSearch()
+                            searchMatchCount = it.matchCount()
+                        }
+                    },
+                    onNext = {
+                        editorHandle?.let {
+                            searchMatchIndex = it.nextSearch()
+                            searchMatchCount = it.matchCount()
+                        }
+                    },
+                    onClose = {
+                        showSearchBar = false
+                        searchQuery = ""
+                        searchMatchCount = 0
+                        searchMatchIndex = -1
+                    }
+                )
+            }
+
+            // 核心代码浏览/编辑区域：Sora Editor 负责虚拟化渲染、行号、自动换行与搜索高亮
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surface)
+            ) {
+                if (codeText.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
                     ) {
-                        OutlinedTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            placeholder = { Text("搜索代码关键词...", fontSize = 11.sp) },
-                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                            trailingIcon = {
-                                if (searchQuery.isNotEmpty()) {
-                                    IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(20.dp)) {
-                                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(14.dp))
+                        if (loadError != null) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    "加载失败: $loadError",
+                                    fontSize = fontSizeSp.sp,
+                                    color = MaterialTheme.colorScheme.error,
+                                    textAlign = TextAlign.Center
+                                )
+                                if (onRetry != null) {
+                                    OutlinedButton(onClick = onRetry) {
+                                        Text("重试")
                                     }
                                 }
-                            },
-                            modifier = Modifier.weight(1f).height(44.dp),
-                            shape = RoundedCornerShape(8.dp),
-                            maxLines = 1,
-                            textStyle = LocalTextStyle.current.copy(fontSize = 12.sp)
-                        )
-
-                        // 匹配数量提示
-                        val countText = when {
-                            searchMatches.isNotEmpty() -> "${currentMatchIndex + 1}/${searchMatches.size}${if (searchMatches.size >= 500) "+" else ""}"
-                            searchQuery.isNotEmpty() -> "0/0"
-                            else -> ""
-                        }
-                        if (countText.isNotEmpty()) {
+                            }
+                        } else if (isLoading) {
                             Text(
-                                text = countText,
-                                fontSize = 11.sp,
+                                "正在读取脚本内容...",
+                                fontSize = fontSizeSp.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Text(
+                                "文件内容为空，点击右上角「编辑」开始编写",
+                                fontSize = fontSizeSp.sp,
                                 fontFamily = FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-
-                        // 上一处匹配
-                        IconButton(
-                            onClick = {
-                                if (searchMatches.isNotEmpty()) {
-                                    currentMatchIndex = (currentMatchIndex - 1 + searchMatches.size) % searchMatches.size
-                                    val targetOffset = searchMatches[currentMatchIndex]
-                                    if (isEditable) {
-                                        textFieldValue = textFieldValue.copy(
-                                            selection = TextRange(targetOffset, targetOffset + searchQuery.length)
-                                        )
-                                    } else {
-                                        val targetLine = lineOffsets.binarySearch(targetOffset).let { if (it < 0) -it - 1 else it }
-                                        coroutineScope.launch {
-                                            lazyListState.animateScrollToItem(minOf(targetLine, totalLines - 1))
-                                        }
-                                    }
-                                }
-                            },
-                            enabled = searchMatches.isNotEmpty(),
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(Icons.Default.KeyboardArrowUp, contentDescription = "上一个", modifier = Modifier.size(18.dp))
-                        }
-
-                        // 下一处匹配
-                        IconButton(
-                            onClick = {
-                                if (searchMatches.isNotEmpty()) {
-                                    currentMatchIndex = (currentMatchIndex + 1) % searchMatches.size
-                                    val targetOffset = searchMatches[currentMatchIndex]
-                                    if (isEditable) {
-                                        textFieldValue = textFieldValue.copy(
-                                            selection = TextRange(targetOffset, targetOffset + searchQuery.length)
-                                        )
-                                    } else {
-                                        val targetLine = lineOffsets.binarySearch(targetOffset).let { if (it < 0) -it - 1 else it }
-                                        coroutineScope.launch {
-                                            lazyListState.animateScrollToItem(minOf(targetLine, totalLines - 1))
-                                        }
-                                    }
-                                }
-                            },
-                            enabled = searchMatches.isNotEmpty(),
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = "下一个", modifier = Modifier.size(18.dp))
-                        }
                     }
-                }
-            }
-
-            // 核心代码浏览/编辑区域
-            if (!isEditable) {
-                // 虚拟化按需渲染，零 OOM 风险，11MB/50MB 文件秒开秒滑
-                val lineNumWidth = remember(totalLines) {
-                    maxOf(40, (totalLines.toString().length * 8 + 18)).dp
-                }
-                val horizontalScrollState = rememberScrollState()
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.surface)
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                do {
-                                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                                    if (event.changes.size >= 2) {
-                                        val zoom = event.calculateZoom()
-                                        if (zoom != 1f) {
-                                            val newSize = (fontSizeSp * zoom).coerceIn(9f, 32f)
-                                            if (kotlin.math.abs(newSize - fontSizeSp) > 0.05f) {
-                                                fontSizeSp = newSize
-                                            }
-                                            event.changes.forEach {
-                                                if (it.positionChanged()) {
-                                                    it.consume()
-                                                }
-                                            }
-                                        }
-                                    }
-                                } while (event.changes.any { it.pressed })
-                            }
-                        }
-                ) {
-                    if (codeText.isEmpty()) {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (loadError != null) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Text(
-                                        "加载失败: $loadError",
-                                        fontSize = fontSizeSp.sp,
-                                        color = MaterialTheme.colorScheme.error,
-                                        textAlign = TextAlign.Center
-                                    )
-                                    if (onRetry != null) {
-                                        OutlinedButton(onClick = onRetry) {
-                                            Text("重试")
-                                        }
-                                    }
-                                }
-                            } else if (isLoading) {
-                                Text(
-                                    "正在读取脚本内容...",
-                                    fontSize = fontSizeSp.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            } else {
-                                Text(
-                                    "文件内容为空，点击右上角「编辑」开始编写",
-                                    fontSize = fontSizeSp.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    } else {
-                        SelectionContainer {
-                            LazyColumn(
-                                state = lazyListState,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .horizontalScroll(horizontalScrollState)
-                            ) {
-                                items(totalLines) { lineIdx ->
-                                    val start = if (lineIdx == 0) 0 else lineOffsets[lineIdx - 1] + 1
-                                    val end = if (lineIdx < lineOffsets.size) lineOffsets[lineIdx] else codeText.length
-                                    val lineStr = if (start <= end && start < codeText.length) {
-                                        codeText.substring(start, minOf(end, codeText.length)).trimEnd('\r')
-                                    } else ""
-
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 1.dp)
-                                    ) {
-                                        DisableSelection {
-                                            Text(
-                                                text = "${lineIdx + 1}",
-                                                modifier = Modifier
-                                                    .width(lineNumWidth)
-                                                    .padding(end = 8.dp),
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = fontSizeSp.sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                                                textAlign = TextAlign.End
-                                            )
-                                        }
-                                        Text(
-                                            text = lineStr.ifEmpty { " " },
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = fontSizeSp.sp,
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                // 编辑模式
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.surface)
-                ) {
-                    // 行号栏 (仅在行数 <= 1000 时渲染，避免过度创建 Node 触发 OOM)
-                    if (totalLines <= 1000) {
-                        Column(
-                            modifier = Modifier
-                                .width(38.dp)
-                                .fillMaxHeight()
-                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                                .verticalScroll(rememberScrollState())
-                                .padding(vertical = 8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            for (i in 1..maxOf(totalLines, 1)) {
-                                Text(
-                                    text = "$i",
-                                    fontSize = fontSizeSp.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                                )
-                            }
-                        }
-                    }
-
-                    TextField(
-                        value = textFieldValue,
-                        onValueChange = { textFieldValue = it },
-                        readOnly = false,
-                        visualTransformation = syntaxTransformation,
-                        placeholder = {
-                            if (codeText.isEmpty()) {
-                                Text("请输入或粘贴脚本代码...", fontSize = fontSizeSp.sp, fontFamily = FontFamily.Monospace)
-                            }
-                        },
+                } else {
+                    SoraCodeEditor(
+                        content = codeText,
+                        fileName = scriptName,
+                        editable = isEditable,
+                        wordWrap = autoWrap,
+                        fontSizeSp = fontSizeSp.toInt(),
+                        isDark = isDark,
+                        searchQuery = searchQuery,
                         modifier = Modifier.fillMaxSize(),
-                        textStyle = LocalTextStyle.current.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = fontSizeSp.sp,
-                            color = MaterialTheme.colorScheme.onSurface
-                        ),
-                        colors = TextFieldDefaults.colors(
-                            focusedContainerColor = MaterialTheme.colorScheme.surface,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                            focusedIndicatorColor = Color.Transparent,
-                            unfocusedIndicatorColor = Color.Transparent
-                        )
+                        onReady = { handle ->
+                            editorHandle = handle
+                            if (isEditable) handle.requestFocus()
+                        },
+                        onSearchState = { count, index ->
+                            searchMatchCount = count
+                            searchMatchIndex = index
+                        }
                     )
                 }
             }
         }
+    }
+
+    if (showExitConfirm) {
+        val dirty = hasUnsavedChanges()
+        AlertDialog(
+            onDismissRequest = { showExitConfirm = false },
+            title = { Text(if (dirty) "未保存的修改" else "退出编辑", fontSize = 15.sp) },
+            text = {
+                Text(
+                    if (dirty) {
+                        "$scriptName 有未保存的修改，直接退出将丢失这些内容。"
+                    } else {
+                        "当前处于编辑模式，退出后将结束本次编辑。"
+                    },
+                    fontSize = 12.sp
+                )
+            },
+            confirmButton = {
+                if (dirty) {
+                    if (onSave != null) {
+                        TextButton(onClick = {
+                            showExitConfirm = false
+                            saveContent(currentCode()) { onBack() }
+                        }) { Text("保存并退出") }
+                    } else {
+                        TextButton(onClick = {
+                            showExitConfirm = false
+                            onBack()
+                        }) { Text("放弃修改并退出", color = MaterialTheme.colorScheme.error) }
+                    }
+                } else {
+                    TextButton(onClick = {
+                        showExitConfirm = false
+                        onBack()
+                    }) { Text("退出") }
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (dirty && onSave != null) {
+                        TextButton(onClick = {
+                            showExitConfirm = false
+                            onBack()
+                        }) { Text("不保存", color = MaterialTheme.colorScheme.error) }
+                    }
+                    TextButton(onClick = { showExitConfirm = false }) { Text("取消") }
+                }
+            }
+        )
     }
 
     if (showLargeFileEditWarning) {
@@ -656,22 +557,33 @@ fun StandaloneScriptEditorScreen(
             title = { Text("文件过大", fontSize = 15.sp) },
             text = {
                 Text(
-                    "当前脚本 ${String.format("%.2f", codeText.length / (1024f * 1024f))} MB（共 $totalLines 行）。\n\n移动端全量编辑可能卡顿或占用大量内存，建议优先流式浏览或在桌面端编辑。是否仍要切换为编辑模式？",
+                    if (isTooLargeToEdit) {
+                        "当前脚本 ${String.format("%.2f", codeText.length / (1024f * 1024f))} MB（共 $totalLines 行）。\n\n文件超过 2MB，为避免内存溢出，仅支持流式查看，请在桌面端编辑。"
+                    } else {
+                        "当前脚本 ${String.format("%.2f", codeText.length / (1024f * 1024f))} MB（共 $totalLines 行）。\n\n移动端全量编辑可能卡顿或占用大量内存，建议优先流式浏览或在桌面端编辑。是否仍要切换为编辑模式？"
+                    },
                     fontSize = 12.sp
                 )
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        showLargeFileEditWarning = false
-                        isEditable = true
+                if (isTooLargeToEdit) {
+                    TextButton(onClick = { showLargeFileEditWarning = false }) { Text("知道了") }
+                } else {
+                    Button(
+                        onClick = {
+                            showLargeFileEditWarning = false
+                            isEditable = true
+                            editorHandle?.requestFocus()
+                        }
+                    ) {
+                        Text("仍要编辑")
                     }
-                ) {
-                    Text("仍要编辑")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showLargeFileEditWarning = false }) { Text("取消") }
+                if (!isTooLargeToEdit) {
+                    TextButton(onClick = { showLargeFileEditWarning = false }) { Text("取消") }
+                }
             }
         )
     }
@@ -679,8 +591,9 @@ fun StandaloneScriptEditorScreen(
     // 从代码编辑器一键添加为定时任务弹窗
     if (showAddToTaskDialog) {
         // parseScriptComment 返回 Pair(名字, cron)，勿反解构
-        val (parsedName, parsedCron) = remember(codeText) {
-            parseScriptComment(codeText, scriptName.substringAfterLast('/'))
+        val dialogCode = currentCode()
+        val (parsedName, parsedCron) = remember(dialogCode) {
+            parseScriptComment(dialogCode, scriptName.substringAfterLast('/'))
         }
         var taskName by remember { mutableStateOf(parsedName) }
         var taskCommand by remember { mutableStateOf("task $scriptName") }
@@ -752,6 +665,38 @@ fun StandaloneScriptEditorScreen(
             dismissButton = {
                 TextButton(onClick = { showAddToTaskDialog = false }) { Text("取消") }
             }
+        )
+    }
+}
+
+/** 紧凑顶栏动作：图标 + 下方小字，避免只剩图标看不出用途 */
+@Composable
+private fun CompactEditorAction(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 1.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (enabled) tint else tint.copy(alpha = 0.4f),
+            modifier = Modifier.size(17.dp)
+        )
+        Text(
+            text = label,
+            fontSize = 8.sp,
+            lineHeight = 9.sp,
+            maxLines = 1,
+            color = if (enabled) tint else tint.copy(alpha = 0.4f)
         )
     }
 }

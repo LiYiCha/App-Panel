@@ -41,7 +41,9 @@ fun ScriptFilePickerSection(
     scriptFiles: List<String>,
     onPicked: (taskName: String, suggestedCommand: String) -> Unit,
     modifier: Modifier = Modifier,
-    labelText: String = "选择脚本文件:"
+    labelText: String = "选择脚本文件:",
+    /** true 时回填工作区相对路径，而不是带解释器的执行命令（本地任务用） */
+    plainPath: Boolean = false
 ) {
     var showFilePicker by remember { mutableStateOf(false) }
 
@@ -84,7 +86,10 @@ fun ScriptFilePickerSection(
                                         file.endsWith(".sh") -> "bash $file"
                                         else -> "python3 $file"
                                     }
-                                    onPicked(baseName.substringBeforeLast("."), suggestedCommand)
+                                    onPicked(
+                                        baseName.substringBeforeLast("."),
+                                        if (plainPath) file else suggestedCommand
+                                    )
                                     showFilePicker = false
                                 }
                                 .padding(vertical = 4.dp, horizontal = 6.dp),

@@ -5,6 +5,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.panel.app.ui.components.VerticalScrollbar
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -123,48 +125,60 @@ fun LoginLogsScreen(
                     }
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 16.dp)
-                ) {
-                    items(filteredLogs) { log ->
-                        val ip = log["ip"]?.toString() ?: "未知 IP"
-                        val address = log["address"]?.toString() ?: log["info"]?.toString() ?: "本地网络/内网"
-                        val time = formatLoginLogTime(
-                            log["createdAt"]?.toString() ?: log["timestamp"]?.toString() ?: log["time"]?.toString()
-                        )
-                        val status = log["status"]?.toString() ?: "0"
-                        val isSuccess = status == "0" || status.equals("success", ignoreCase = true)
+                val listState = rememberLazyListState()
+                Row(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = 16.dp)
+                    ) {
+                        items(filteredLogs) { log ->
+                            val ip = log["ip"]?.toString() ?: "未知 IP"
+                            val address = log["address"]?.toString() ?: log["info"]?.toString() ?: "本地网络/内网"
+                            val time = formatLoginLogTime(
+                                log["createdAt"]?.toString() ?: log["timestamp"]?.toString() ?: log["time"]?.toString()
+                            )
+                            val status = log["status"]?.toString() ?: "0"
+                            val isSuccess = status == "0" || status.equals("success", ignoreCase = true)
 
-                        ElevatedCard(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(text = ip, fontSize = 14.sp, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.titleMedium)
-                                    Surface(
-                                        color = if (isSuccess) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
-                                        shape = RoundedCornerShape(4.dp)
+                            ElevatedCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = if (isSuccess) "登录成功" else "登录失败",
-                                            fontSize = 9.sp,
-                                            color = if (isSuccess) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
+                                        Text(text = ip, fontSize = 14.sp, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.titleMedium)
+                                        Surface(
+                                            color = if (isSuccess) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
+                                            shape = RoundedCornerShape(4.dp)
+                                        ) {
+                                            Text(
+                                                text = if (isSuccess) "登录成功" else "登录失败",
+                                                fontSize = 9.sp,
+                                                color = if (isSuccess) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
                                     }
+                                    Text(text = "归属地/设备: $address", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(text = "时间: $time", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                                Text(text = "归属地/设备: $address", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(text = "时间: $time", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
+                    VerticalScrollbar(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .padding(vertical = 4.dp)
+                    )
                 }
             }
         }

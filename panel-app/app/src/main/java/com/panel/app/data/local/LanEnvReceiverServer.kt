@@ -1,0 +1,853 @@
+package com.panel.app.data.local
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.google.gson.Gson
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import kotlin.math.ln
+import kotlin.random.Random
+
+data class LanEnvPayload(
+    val name: String = "",
+    val value: String = "",
+    val remarks: String = "",
+    val enabled: Boolean = true
+)
+
+data class LanImportRequest(
+    val mode: String = "merge",
+    val envs: List<LanEnvPayload> = emptyList()
+)
+
+data class LanFilePayload(
+    val path: String = "",
+    val content: String = "",
+    val overwrite: Boolean = false
+)
+
+data class LanFileImportRequest(
+    val files: List<LanFilePayload> = emptyList()
+)
+
+/** 安全检测风险等级 */
+enum class LanRiskLevel { SAFE, MEDIUM, HIGH }
+
+data class LanSecurityFinding(
+    val level: LanRiskLevel,
+    val title: String,
+    val detail: String
+)
+
+data class LanFileRiskReport(
+    val path: String,
+    val findings: List<LanSecurityFinding>
+) {
+    val maxLevel: LanRiskLevel
+        get() = when {
+            findings.any { it.level == LanRiskLevel.HIGH } -> LanRiskLevel.HIGH
+            findings.any { it.level == LanRiskLevel.MEDIUM } -> LanRiskLevel.MEDIUM
+            else -> LanRiskLevel.SAFE
+        }
+}
+
+/** 局域网接收文件安全扫描器：检测恶意命令、外泄/执行特征、加密/混淆载荷与危险扩展名 */
+object LanFileSecurityScanner {
+
+    private val HIGH_RISK_EXTS = setOf(
+        ".exe", ".dll", ".so", ".apk", ".dex", ".jar", ".bat", ".cmd", ".vbs", ".ps1", ".scr", ".com", ".msi"
+    )
+    private val MEDIUM_RISK_EXTS = setOf(
+        ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".enc", ".bin", ".dat", ".pem", ".key", ".p12", ".jks"
+    )
+
+    private val MALICIOUS_PATTERNS: List<Pair<Regex, Pair<String, String>>> = listOf(
+        Regex("""rm\s+-[a-zA-Z]*r[a-zA-Z]*f\s+/(?:\s|$|\*)""") to (
+            "高危破坏性命令" to "检测到疑似递归删除根目录 (rm -rf /) 命令"
+        ),
+        Regex("""\b(mkfs|fdisk|parted|dd\s+if=)""") to (
+            "磁盘破坏性命令" to "检测到低级磁盘操作命令 (mkfs/dd/fdisk)"
+        ),
+        Regex("""(curl|wget)\b[^\n|]{0,160}\|\s*(sh|bash|ash|python|node)""", RegexOption.IGNORE_CASE) to (
+            "远程下载直接执行" to "检测到从网络下载内容并直接通过管道执行"
+        ),
+        Regex("""\b(os\.system|subprocess\.(Popen|call|run|check_output)|Runtime\.getRuntime\(\)\.exec|child_process)\b""") to (
+            "系统命令执行" to "检测到调用操作系统外部命令接口"
+        ),
+        Regex("""\b(nc\s+-e|bash\s+-i\s+>&|/dev/tcp/|powershell\s+-enc)""", RegexOption.IGNORE_CASE) to (
+            "疑似反弹 Shell / 隐藏执行" to "检测到疑似远程控制或编码执行命令"
+        ),
+        Regex("""\beval\s*\(|\bexec\s*\(|new\s+Function\s*\(""") to (
+            "动态代码执行" to "检测到 eval/exec/Function 动态执行，可能隐藏真实行为"
+        ),
+        Regex("""chmod\s+777\b""") to (
+            "危险权限变更" to "检测到 chmod 777 放开全部权限"
+        )
+    )
+
+    private val ENCRYPTED_OBFUSCATED_PATTERNS: List<Pair<Regex, Pair<String, String>>> = listOf(
+        Regex("""-----BEGIN\s+(PGP|RSA|OPENSSH|EC|ENCRYPTED|PRIVATE)\b""") to (
+            "检测到密钥或加密块" to "内容包含 PEM/PGP 私钥或加密数据头"
+        ),
+        Regex("""\b(pyarmor|marshal\.loads|zlib\.decompress|base64\.b64decode|CryptoJS\.AES\.decrypt)\b""", RegexOption.IGNORE_CASE) to (
+            "检测到加密/混淆载荷" to "疑似经过 PyArmor、Base64、zlib 或 AES 加密/加壳混淆"
+        ),
+        Regex("""eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*d""") to (
+            "JS Packer 混淆代码" to "检测到典型 JavaScript Packer 压缩混淆壳"
+        ),
+        Regex("""_0x[a-fA-F0-9]{4,}""") to (
+            "疑似 JS 混淆变量名" to "检测到大量 _0xXXXX 形式混淆标识符"
+        ),
+        Regex("""\b(Buffer\.from\([^)]*['"]base64['"]|atob\s*\()""") to (
+            "Base64 解码载荷" to "检测到运行时 Base64 解码，建议确认解码后内容"
+        )
+    )
+
+    private val LONG_ENCODED_RUN = Regex("""[A-Za-z0-9+/=_-]{300,}""")
+
+    fun scanFile(file: LanFilePayload): LanFileRiskReport {
+        val findings = mutableListOf<LanSecurityFinding>()
+        val lowerPath = file.path.lowercase(Locale.US)
+        val fileName = lowerPath.substringAfterLast('/')
+
+        // 1. 扩展名检查
+        if (HIGH_RISK_EXTS.any { lowerPath.endsWith(it) }) {
+            findings.add(
+                LanSecurityFinding(
+                    LanRiskLevel.HIGH,
+                    "危险可执行文件类型",
+                    "文件名以高危可执行/动态库后缀结尾，不建议直接保存或运行"
+                )
+            )
+        } else if (MEDIUM_RISK_EXTS.any { lowerPath.endsWith(it) }) {
+            findings.add(
+                LanSecurityFinding(
+                    LanRiskLevel.MEDIUM,
+                    "加密/二进制/压缩文件",
+                    "该后缀通常为压缩包、密钥或加密文件，无法直接审查内部逻辑"
+                )
+            )
+        }
+        if (fileName.startsWith(".")) {
+            findings.add(
+                LanSecurityFinding(
+                    LanRiskLevel.HIGH,
+                    "隐藏文件/配置文件",
+                    "以点号开头的隐藏文件可能会影响环境或脚本启动行为"
+                )
+            )
+        }
+
+        val content = file.content
+        // 2. 空字节或高比例不可打印控制字符（疑似加密二进制/伪装文本）
+        val controlCount = content.count { ch ->
+            ch == '\u0000' || (ch.code < 32 && ch != '\n' && ch != '\r' && ch != '\t')
+        }
+        if (content.contains('\u0000') || (content.isNotEmpty() && controlCount.toFloat() / content.length > 0.03f)) {
+            findings.add(
+                LanSecurityFinding(
+                    LanRiskLevel.HIGH,
+                    "疑似加密或二进制数据",
+                    "检测到空字节或异常比例控制字符，可能是加密文件或伪装成文本的二进制载荷"
+                )
+            )
+        }
+
+        // 3. 恶意/高危命令特征
+        for ((regex, desc) in MALICIOUS_PATTERNS) {
+            if (regex.containsMatchIn(content)) {
+                findings.add(LanSecurityFinding(LanRiskLevel.HIGH, desc.first, desc.second))
+            }
+        }
+
+        // 4. 加密/混淆特征
+        for ((regex, desc) in ENCRYPTED_OBFUSCATED_PATTERNS) {
+            if (regex.containsMatchIn(content)) {
+                findings.add(LanSecurityFinding(LanRiskLevel.HIGH, desc.first, desc.second))
+            }
+        }
+
+        // 5. 超长无空格编码串 / 高信息熵检测（加密密文特征）
+        if (LONG_ENCODED_RUN.containsMatchIn(content)) {
+            findings.add(
+                LanSecurityFinding(
+                    LanRiskLevel.HIGH,
+                    "检测到超长编码/密文串",
+                    "存在超过 300 字符的连续编码字符串，疑似加密或 Base64/Hex 混淆载荷"
+                )
+            )
+        } else if (content.length >= 256) {
+            val entropy = shannonEntropy(content.take(4096))
+            if (entropy >= 5.5) {
+                findings.add(
+                    LanSecurityFinding(
+                        LanRiskLevel.HIGH,
+                        "文本信息熵异常偏高",
+                        "熵值 ${"%.2f".format(entropy)} bits/char，疑似加密文件或强混淆代码"
+                    )
+                )
+            }
+        }
+
+        // 6. 大文件提醒
+        if (content.length > 256 * 1024) {
+            findings.add(
+                LanSecurityFinding(
+                    LanRiskLevel.MEDIUM,
+                    "文件体积较大",
+                    "文件约 ${content.length / 1024} KB，建议确认内容来源可信"
+                )
+            )
+        }
+
+        return LanFileRiskReport(file.path, findings.distinctBy { it.title })
+    }
+
+    fun scanEnv(env: LanEnvPayload): List<LanSecurityFinding> {
+        val findings = mutableListOf<LanSecurityFinding>()
+        val combined = "${env.name}=${env.value}"
+        if (combined.contains('\n') || combined.contains(";") || combined.contains("&&") || combined.contains("$(")) {
+            findings.add(
+                LanSecurityFinding(
+                    LanRiskLevel.MEDIUM,
+                    "包含 Shell 特殊符号",
+                    "变量值包含换行、分号或命令替换符，请核对是否为正常配置"
+                )
+            )
+        }
+        if (MALICIOUS_PATTERNS.any { it.first.containsMatchIn(env.value) }) {
+            findings.add(
+                LanSecurityFinding(
+                    LanRiskLevel.HIGH,
+                    "变量值含高危命令特征",
+                    "检测到疑似可执行/破坏性命令，请仔细核对"
+                )
+            )
+        }
+        if (env.value.contains("-----BEGIN ") || LONG_ENCODED_RUN.containsMatchIn(env.value)) {
+            findings.add(
+                LanSecurityFinding(
+                    LanRiskLevel.MEDIUM,
+                    "疑似密钥或长密文",
+                    "变量值包含证书/私钥头或超长编码字符串"
+                )
+            )
+        }
+        return findings.distinctBy { it.title }
+    }
+
+    private fun shannonEntropy(text: String): Double {
+        if (text.isEmpty()) return 0.0
+        val counts = HashMap<Char, Int>()
+        for (c in text) counts[c] = (counts[c] ?: 0) + 1
+        val len = text.length.toDouble()
+        var entropy = 0.0
+        for (count in counts.values) {
+            val p = count / len
+            entropy -= p * (ln(p) / ln(2.0))
+        }
+        return entropy
+    }
+}
+
+/** 待用户手动确认的局域网接收条目（禁止自动写入本地库/工作区） */
+sealed class LanPendingItem {
+    abstract val id: String
+    abstract val timeText: String
+    abstract val senderIp: String
+
+    data class EnvBatch(
+        override val id: String,
+        override val timeText: String,
+        override val senderIp: String,
+        val mode: String,
+        val envs: List<LanEnvPayload>
+    ) : LanPendingItem()
+
+    data class FileBatch(
+        override val id: String,
+        override val timeText: String,
+        override val senderIp: String,
+        val files: List<LanFilePayload>
+    ) : LanPendingItem()
+}
+
+data class LanReceiveRecord(
+    val timeText: String,
+    val senderIp: String,
+    val kind: String, // "env" | "file"
+    val names: List<String>,
+    val mode: String,
+    val imported: Int,
+    val updated: Int
+)
+
+data class LanReceiverState(
+    val enabled: Boolean = false,
+    val running: Boolean = false,
+    val port: Int = 9527,
+    val pairToken: String = "",
+    val lanAddresses: List<String> = emptyList(),
+    val lastError: String? = null,
+    val pendingItems: List<LanPendingItem> = emptyList(),
+    val recentRecords: List<LanReceiveRecord> = emptyList()
+)
+
+/**
+ * 安全增强型局域网 HTTP 接收服务（零额外依赖）：
+ * - GET  /api/ping         (Bearer Token 鉴权，返回能力列表 ["envs", "files"])
+ * - POST /api/envs/import  (仅暂存到待确认队列，需用户在手机端编辑/确认后才写入 LocalEnvStore)
+ * - POST /api/files/import (仅暂存到待确认队列，需用户在手机端编辑/确认后才写入工作区)
+ */
+object LanEnvReceiverServer {
+
+    private const val PREFS_NAME = "panel_lan_receiver"
+    private const val KEY_ENABLED = "lan_enabled"
+    private const val KEY_PORT = "lan_port"
+    private const val KEY_TOKEN = "lan_pair_token"
+    private const val MAX_BODY_BYTES = 2 * 1024 * 1024
+    private const val MAX_ENVS_PER_BATCH = 100
+    private const val MAX_FILES_PER_BATCH = 20
+    private const val MAX_PENDING = 50
+    private const val MAX_RECORDS = 50
+    private const val MAX_AUTH_FAILS = 5
+    private const val LOCKOUT_MS = 60_000L
+
+    private val gson = Gson()
+    private val workerPool = Executors.newCachedThreadPool { r ->
+        Thread(r, "LanEnvWorker").apply { isDaemon = true }
+    }
+    private val acceptLock = Any()
+    private val importLock = Any()
+
+    private data class AuthFailureTracker(var failCount: Int = 0, var lockedUntilMs: Long = 0L)
+    private val authFailures = ConcurrentHashMap<String, AuthFailureTracker>()
+
+    @Volatile private var appContext: Context? = null
+    @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile private var acceptThread: Thread? = null
+
+    private val _state = MutableStateFlow(LanReceiverState())
+    val state: StateFlow<LanReceiverState> = _state
+
+    private fun prefs(): SharedPreferences =
+        requireNotNull(appContext) { "LanEnvReceiverServer not initialized" }
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun init(context: Context) {
+        if (appContext != null) return
+        appContext = context.applicationContext
+        val sp = prefs()
+        var token = sp.getString(KEY_TOKEN, "").orEmpty()
+        if (token.isBlank()) {
+            token = generatePairToken()
+            sp.edit().putString(KEY_TOKEN, token).apply()
+        }
+        val port = sp.getInt(KEY_PORT, 9527).coerceIn(1024, 65535)
+        val enabled = sp.getBoolean(KEY_ENABLED, false)
+        _state.value = LanReceiverState(
+            enabled = enabled,
+            running = false,
+            port = port,
+            pairToken = token,
+            lanAddresses = queryLanIpv4()
+        )
+        if (enabled) startLocked()
+    }
+
+    fun refreshAddresses() {
+        _state.value = _state.value.copy(lanAddresses = queryLanIpv4())
+    }
+
+    fun setEnabled(enable: Boolean) {
+        prefs().edit().putBoolean(KEY_ENABLED, enable).apply()
+        _state.value = _state.value.copy(enabled = enable, lastError = null, lanAddresses = queryLanIpv4())
+        if (enable) startLocked() else stopLocked()
+    }
+
+    fun updatePort(newPort: Int): Boolean {
+        if (newPort !in 1024..65535) {
+            _state.value = _state.value.copy(lastError = "端口范围需在 1024 ~ 65535")
+            return false
+        }
+        prefs().edit().putInt(KEY_PORT, newPort).apply()
+        val wasRunning = _state.value.enabled
+        stopLocked()
+        _state.value = _state.value.copy(port = newPort, lastError = null, lanAddresses = queryLanIpv4())
+        if (wasRunning) startLocked()
+        return true
+    }
+
+    fun regenerateToken(): String {
+        val next = generatePairToken()
+        prefs().edit().putString(KEY_TOKEN, next).apply()
+        authFailures.clear()
+        _state.value = _state.value.copy(pairToken = next)
+        return next
+    }
+
+    fun clearRecords() {
+        synchronized(importLock) {
+            _state.value = _state.value.copy(recentRecords = emptyList())
+        }
+    }
+
+    fun dismissPending(id: String) {
+        synchronized(importLock) {
+            _state.value = _state.value.copy(
+                pendingItems = _state.value.pendingItems.filterNot { it.id == id }
+            )
+        }
+    }
+
+    fun clearPending() {
+        synchronized(importLock) {
+            _state.value = _state.value.copy(pendingItems = emptyList())
+        }
+    }
+
+    /** 手动确认导入待处理环境变量批次（支持传入编辑后的列表与覆盖/合并模式，原子防重提交） */
+    fun approvePendingEnv(
+        id: String,
+        modeOverride: String? = null,
+        editedEnvs: List<LanEnvPayload>? = null
+    ): Result<Pair<Int, Int>> = runCatching {
+        synchronized(importLock) {
+            val item = _state.value.pendingItems.filterIsInstance<LanPendingItem.EnvBatch>()
+                .firstOrNull { it.id == id } ?: error("待处理条目不存在或已处理")
+            val effectiveMode = if ((modeOverride ?: item.mode) == "overwrite") "overwrite" else "merge"
+            val targetEnvs = (editedEnvs ?: item.envs).filter { it.name.trim().isNotBlank() }
+            if (targetEnvs.isEmpty()) error("没有可导入的有效环境变量")
+            val (imported, updated, names) = applyEnvImportLocked(LanImportRequest(mode = effectiveMode, envs = targetEnvs))
+            val record = LanReceiveRecord(
+                timeText = item.timeText,
+                senderIp = item.senderIp,
+                kind = "env",
+                names = names,
+                mode = effectiveMode,
+                imported = imported,
+                updated = updated
+            )
+            _state.value = _state.value.copy(
+                pendingItems = _state.value.pendingItems.filterNot { it.id == id },
+                recentRecords = (listOf(record) + _state.value.recentRecords).take(MAX_RECORDS)
+            )
+            imported to updated
+        }
+    }
+
+    /** 手动确认写入待处理工作区文件批次（支持传入编辑后的路径与内容，原子防重提交） */
+    fun approvePendingFiles(
+        id: String,
+        overwriteExisting: Boolean,
+        editedFiles: List<LanFilePayload>? = null,
+        saveFile: (path: String, content: String, overwrite: Boolean) -> Result<String>
+    ): Result<List<String>> = runCatching {
+        synchronized(importLock) {
+            val item = _state.value.pendingItems.filterIsInstance<LanPendingItem.FileBatch>()
+                .firstOrNull { it.id == id } ?: error("待处理条目不存在或已处理")
+            val targetFiles = editedFiles ?: item.files
+            if (targetFiles.isEmpty()) error("没有可保存的文件")
+            val sanitizedFiles = targetFiles.map { f ->
+                val cleanPath = sanitizeRelativePath(f.path) ?: error("文件路径不合法: ${f.path}")
+                f.copy(path = cleanPath)
+            }
+            val savedPaths = mutableListOf<String>()
+            for (file in sanitizedFiles) {
+                val savedPath = saveFile(file.path, file.content, overwriteExisting).getOrThrow()
+                savedPaths.add(savedPath)
+            }
+            val record = LanReceiveRecord(
+                timeText = item.timeText,
+                senderIp = item.senderIp,
+                kind = "file",
+                names = savedPaths,
+                mode = if (overwriteExisting) "overwrite" else "copy",
+                imported = savedPaths.size,
+                updated = 0
+            )
+            _state.value = _state.value.copy(
+                pendingItems = _state.value.pendingItems.filterNot { it.id == id },
+                recentRecords = (listOf(record) + _state.value.recentRecords).take(MAX_RECORDS)
+            )
+            savedPaths
+        }
+    }
+
+    fun sanitizeRelativePath(raw: String): String? {
+        if (raw.isBlank() || raw.contains('\u0000')) return null
+        val unified = raw.replace('\\', '/').trim()
+        if (unified.startsWith("/") || unified.contains(":")) return null
+        val segments = unified.split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return null
+        if (segments.any { it == "." || it == ".." || it.any { ch -> ch.code < 32 } }) return null
+        return segments.joinToString("/")
+    }
+
+    private fun generatePairToken(): String = Random.nextInt(100000, 999999).toString()
+
+    private fun startLocked() {
+        synchronized(acceptLock) {
+            if (serverSocket != null && !serverSocket!!.isClosed) return
+            val port = _state.value.port
+            try {
+                val ss = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(port))
+                }
+                serverSocket = ss
+                _state.value = _state.value.copy(running = true, lastError = null, lanAddresses = queryLanIpv4())
+                val t = Thread({
+                    while (!ss.isClosed) {
+                        try {
+                            val sock = ss.accept()
+                            workerPool.execute { handleClient(sock) }
+                        } catch (_: Exception) {
+                            break
+                        }
+                    }
+                    _state.value = _state.value.copy(running = false)
+                }, "LanEnvAccept")
+                t.isDaemon = true
+                acceptThread = t
+                t.start()
+            } catch (e: Exception) {
+                serverSocket = null
+                _state.value = _state.value.copy(running = false, lastError = "监听端口 $port 失败: ${e.message}")
+            }
+        }
+    }
+
+    private fun stopLocked() = synchronized(acceptLock) {
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        acceptThread = null
+        _state.value = _state.value.copy(running = false)
+    }
+
+    private fun isAllowedLanAddress(addr: InetAddress?): Boolean {
+        if (addr == null) return false
+        return addr.isSiteLocalAddress || addr.isLinkLocalAddress || addr.isLoopbackAddress
+    }
+
+    private fun handleClient(socket: Socket) {
+        socket.use { s ->
+            runCatching {
+                s.soTimeout = 10_000
+                val remoteAddr = s.inetAddress
+                val senderIp = remoteAddr?.hostAddress ?: "unknown"
+                val output = s.getOutputStream()
+
+                if (!isAllowedLanAddress(remoteAddr)) {
+                    writeJson(output, 403, """{"code":403,"msg":"仅允许局域网内网来源访问"}""")
+                    return
+                }
+
+                val now = System.currentTimeMillis()
+                val tracker = authFailures[senderIp]
+                if (tracker != null && tracker.lockedUntilMs > now) {
+                    writeJson(output, 429, """{"code":429,"msg":"配对码错误次数过多，请 1 分钟后重试"}""")
+                    return
+                }
+
+                val input = BufferedInputStream(s.getInputStream())
+                val requestLine = readLineAscii(input) ?: return
+                val parts = requestLine.split(' ')
+                if (parts.size < 2) {
+                    writeJson(output, 400, """{"code":400,"msg":"Bad Request"}""")
+                    return
+                }
+                val method = parts[0].uppercase(Locale.US)
+                val path = parts[1].substringBefore('?')
+
+                val headers = mutableMapOf<String, String>()
+                while (true) {
+                    val line = readLineAscii(input) ?: break
+                    if (line.isEmpty()) break
+                    val idx = line.indexOf(':')
+                    if (idx > 0) {
+                        headers[line.substring(0, idx).trim().lowercase(Locale.US)] = line.substring(idx + 1).trim()
+                    }
+                }
+
+                // 常量时间校验 Bearer Token + 失败限流
+                val expected = _state.value.pairToken
+                val auth = headers["authorization"].orEmpty()
+                val provided = if (auth.startsWith("Bearer ", ignoreCase = true)) {
+                    auth.substring(7).trim()
+                } else ""
+                val tokenValid = expected.isNotBlank() &&
+                    MessageDigest.isEqual(expected.toByteArray(Charsets.UTF_8), provided.toByteArray(Charsets.UTF_8))
+                if (!tokenValid) {
+                    val entry = authFailures.computeIfAbsent(senderIp) { AuthFailureTracker() }
+                    synchronized(entry) {
+                        entry.failCount++
+                        if (entry.failCount >= MAX_AUTH_FAILS) {
+                            entry.lockedUntilMs = now + LOCKOUT_MS
+                            entry.failCount = 0
+                        }
+                    }
+                    writeJson(output, 401, """{"code":401,"msg":"配对码错误"}""")
+                    return
+                }
+                authFailures.remove(senderIp)
+
+                when {
+                    method == "GET" && path == "/api/ping" -> {
+                        writeJson(output, 200, """{"code":200,"msg":"烛龙局域网接收在线","capabilities":["envs","files"]}""")
+                    }
+                    method == "POST" && path == "/api/envs/import" -> {
+                        val bodyText = readValidatedBody(input, headers, output) ?: return
+                        val req = runCatching { gson.fromJson(bodyText, LanImportRequest::class.java) }.getOrNull()
+                        val validEnvs = req?.envs.orEmpty().filter { it.name.trim().isNotBlank() }
+                        if (validEnvs.isEmpty()) {
+                            writeJson(output, 400, """{"code":400,"msg":"未包含有效环境变量"}""")
+                            return
+                        }
+                        if (validEnvs.size > MAX_ENVS_PER_BATCH) {
+                            writeJson(output, 400, """{"code":400,"msg":"单次最多推送 $MAX_ENVS_PER_BATCH 个变量"}""")
+                            return
+                        }
+                        val trimmed = validEnvs.map { it.copy(name = it.name.trim()) }
+                        val highRiskCount = trimmed.count { env ->
+                            LanFileSecurityScanner.scanEnv(env).any { it.level == LanRiskLevel.HIGH }
+                        }
+                        val timeText = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                        enqueuePending(
+                            LanPendingItem.EnvBatch(
+                                id = UUID.randomUUID().toString(),
+                                timeText = timeText,
+                                senderIp = senderIp,
+                                mode = if (req?.mode == "overwrite") "overwrite" else "merge",
+                                envs = trimmed
+                            )
+                        )
+                        writeJson(
+                            output,
+                            200,
+                            gson.toJson(mapOf(
+                                "code" to 200,
+                                "msg" to "已进入待确认队列，请在烛龙手机端编辑或确认导入",
+                                "pendingCount" to trimmed.size,
+                                "highRiskCount" to highRiskCount
+                            ))
+                        )
+                    }
+                    method == "POST" && path == "/api/files/import" -> {
+                        val bodyText = readValidatedBody(input, headers, output) ?: return
+                        val req = runCatching { gson.fromJson(bodyText, LanFileImportRequest::class.java) }.getOrNull()
+                        val rawFiles = req?.files.orEmpty()
+                        if (rawFiles.isEmpty()) {
+                            writeJson(output, 400, """{"code":400,"msg":"未包含有效文件"}""")
+                            return
+                        }
+                        if (rawFiles.size > MAX_FILES_PER_BATCH) {
+                            writeJson(output, 400, """{"code":400,"msg":"单次最多推送 $MAX_FILES_PER_BATCH 个文件"}""")
+                            return
+                        }
+                        val sanitized = mutableListOf<LanFilePayload>()
+                        for (file in rawFiles) {
+                            val cleanPath = sanitizeRelativePath(file.path)
+                            if (cleanPath == null) {
+                                writeJson(output, 400, """{"code":400,"msg":"存在非法文件路径: ${file.path.take(40)}"}""")
+                                return
+                            }
+                            sanitized.add(file.copy(path = cleanPath))
+                        }
+                        val highRiskCount = sanitized.count { f ->
+                            LanFileSecurityScanner.scanFile(f).maxLevel == LanRiskLevel.HIGH
+                        }
+                        val timeText = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                        enqueuePending(
+                            LanPendingItem.FileBatch(
+                                id = UUID.randomUUID().toString(),
+                                timeText = timeText,
+                                senderIp = senderIp,
+                                files = sanitized
+                            )
+                        )
+                        writeJson(
+                            output,
+                            200,
+                            gson.toJson(mapOf(
+                                "code" to 200,
+                                "msg" to "文件已进入待确认队列，请在烛龙手机端审查并手动确认保存",
+                                "pendingCount" to sanitized.size,
+                                "highRiskCount" to highRiskCount
+                            ))
+                        )
+                    }
+                    else -> writeJson(output, 404, """{"code":404,"msg":"Not Found"}""")
+                }
+            }
+        }
+    }
+
+    private fun readValidatedBody(
+        input: BufferedInputStream,
+        headers: Map<String, String>,
+        output: OutputStream
+    ): String? {
+        val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+        if (contentLength <= 0 || contentLength > MAX_BODY_BYTES) {
+            writeJson(output, 400, """{"code":400,"msg":"请求体长度无效或超出 2MB 上限"}""")
+            return null
+        }
+        val bodyBytes = readExactBytesOrNull(input, contentLength)
+        if (bodyBytes == null) {
+            writeJson(output, 400, """{"code":400,"msg":"请求体传输不完整"}""")
+            return null
+        }
+        return String(bodyBytes, Charsets.UTF_8)
+    }
+
+    private fun enqueuePending(item: LanPendingItem) {
+        synchronized(importLock) {
+            _state.value = _state.value.copy(
+                pendingItems = (listOf(item) + _state.value.pendingItems).take(MAX_PENDING)
+            )
+        }
+    }
+
+    private fun applyEnvImportLocked(req: LanImportRequest): Triple<Int, Int, List<String>> {
+        val ctx = requireNotNull(appContext)
+        val store = LocalEnvStore(ctx)
+        val existing = store.list().toMutableList()
+        val isMerge = req.mode != "overwrite"
+        var imported = 0
+        var updated = 0
+        val names = mutableListOf<String>()
+
+        for (item in req.envs) {
+            val cleanName = item.name.trim()
+            if (cleanName.isBlank()) continue
+            names.add(cleanName)
+            val matchIdx = existing.indexOfFirst { it.name == cleanName }
+            if (matchIdx >= 0) {
+                val match = existing[matchIdx]
+                val mergedValue = if (isMerge) {
+                    if (item.value.isBlank()) {
+                        match.value
+                    } else {
+                        val parts = match.value.split("@").filter { it.isNotBlank() }
+                        if (parts.contains(item.value)) match.value
+                        else (parts + item.value).joinToString("@")
+                    }
+                } else {
+                    item.value
+                }
+                val saved = store.save(
+                    match.copy(
+                        value = mergedValue,
+                        remarks = item.remarks.ifBlank { match.remarks },
+                        enabled = item.enabled
+                    )
+                )
+                existing[matchIdx] = saved
+                updated++
+            } else {
+                val saved = store.save(
+                    LocalEnvEntry(
+                        id = UUID.randomUUID().toString(),
+                        name = cleanName,
+                        value = item.value,
+                        remarks = item.remarks,
+                        enabled = item.enabled,
+                        secret = false
+                    )
+                )
+                existing.add(saved)
+                imported++
+            }
+        }
+        return Triple(imported, updated, names)
+    }
+
+    private fun readLineAscii(input: BufferedInputStream): String? {
+        val buf = ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (buf.size() == 0) null else buf.toString("ISO-8859-1")
+            if (b == '\n'.code) break
+            if (b != '\r'.code) buf.write(b)
+            if (buf.size() > 8192) return null
+        }
+        return buf.toString("ISO-8859-1")
+    }
+
+    private fun readExactBytesOrNull(input: BufferedInputStream, length: Int): ByteArray? {
+        val out = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val read = input.read(out, offset, length - offset)
+            if (read <= 0) return null
+            offset += read
+        }
+        return out
+    }
+
+    private fun writeJson(output: OutputStream, status: Int, json: String) {
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        val reason = when (status) {
+            200 -> "OK"
+            400 -> "Bad Request"
+            401 -> "Unauthorized"
+            403 -> "Forbidden"
+            404 -> "Not Found"
+            429 -> "Too Many Requests"
+            else -> "OK"
+        }
+        val header = "HTTP/1.1 $status $reason\r\n" +
+            "Content-Type: application/json; charset=utf-8\r\n" +
+            "Content-Length: ${bytes.size}\r\n" +
+            "Connection: close\r\n\r\n"
+        output.write(header.toByteArray(Charsets.ISO_8859_1))
+        output.write(bytes)
+        output.flush()
+    }
+
+    private fun queryLanIpv4(): List<String> {
+        return try {
+            val preferred = mutableListOf<String>()
+            val fallback = mutableListOf<String>()
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val ifaceName = iface.name.orEmpty().lowercase(Locale.US)
+                val isLanIface = ifaceName.startsWith("wlan") || ifaceName.startsWith("ap") || ifaceName.startsWith("eth")
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (isLanIface && addr.isSiteLocalAddress) {
+                            preferred.add(ip)
+                        } else if (addr.isSiteLocalAddress) {
+                            fallback.add(ip)
+                        }
+                    }
+                }
+            }
+            (preferred + fallback).distinct()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+}

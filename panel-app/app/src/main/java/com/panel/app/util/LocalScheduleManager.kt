@@ -5,6 +5,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import java.util.concurrent.ConcurrentHashMap
+import android.net.Uri
 import com.panel.app.data.local.LocalSchedule
 import com.panel.app.data.local.LocalScheduleStore
 
@@ -19,6 +21,8 @@ object LocalScheduleManager {
 
     /** 用同一个 requestCode 覆盖旧的 PendingIntent，保证每个脚本只有一个待触发闹钟 */
     private const val REQUEST_OFFSET = 10_000
+    private val requestCodes = ConcurrentHashMap<String, Int>()
+    private val usedRequestCodes = mutableSetOf<Int>()
 
     fun scheduleNext(context: Context, schedule: LocalSchedule) {
         val app = context.applicationContext
@@ -26,7 +30,10 @@ object LocalScheduleManager {
             cancel(app, schedule.scriptName)
             return
         }
-        val next = CronNextRun.computeNextMillis(schedule.cron) ?: return
+        val next = CronNextRun.computeNextMillis(schedule.cron) ?: run {
+            cancel(app, schedule.scriptName)
+            return
+        }
         val alarmManager = app.getSystemService(AlarmManager::class.java) ?: return
         val pending = pendingIntent(app, schedule.scriptName)
 
@@ -57,12 +64,23 @@ object LocalScheduleManager {
         val intent = Intent(context, LocalScheduleReceiver::class.java).apply {
             action = ACTION_FIRE
             putExtra(EXTRA_SCRIPT, scriptName)
+            data = Uri.parse("panelapp://local-script/${Uri.encode(scriptName)}")
         }
         return PendingIntent.getBroadcast(
             context,
-            REQUEST_OFFSET + scriptName.hashCode(),
+            requestCode(scriptName),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+    }
+
+    @Synchronized
+    private fun requestCode(scriptName: String): Int {
+        requestCodes[scriptName]?.let { return it }
+        var candidate = REQUEST_OFFSET + (scriptName.hashCode() and 0x3FFF)
+        while (candidate in usedRequestCodes) candidate++
+        usedRequestCodes += candidate
+        requestCodes[scriptName] = candidate
+        return candidate
     }
 }

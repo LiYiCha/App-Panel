@@ -358,7 +358,7 @@ private fun WelcomeContent(
 
         // 能力标签
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("任务列表", "环境变量", if (localScriptEnabled) "本地脚本" else "配置与脚本")
+            listOf("任务", "环境变量", "文件")
                 .forEach { label ->
                     Surface(
                         shape = RoundedCornerShape(999.dp),

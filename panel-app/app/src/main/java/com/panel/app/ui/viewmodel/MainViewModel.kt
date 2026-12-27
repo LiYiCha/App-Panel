@@ -9,10 +9,16 @@ import com.panel.app.data.adapter.BaihuPanelAdapter
 import com.panel.app.data.adapter.QinglongApiHelpers
 import com.panel.app.data.adapter.QinglongV10Adapter
 import com.panel.app.data.adapter.QinglongV15Adapter
+import com.panel.app.data.io.ImportedTextFile
+import com.panel.app.data.io.TextFileImporter
 import com.panel.app.data.remote.api.BaihuOpenApp
 import com.panel.app.data.remote.api.QinglongV15Api
 import com.panel.app.data.backup.*
+import com.panel.app.data.cache.ScriptDiskCache
 import com.panel.app.data.model.*
+import com.panel.app.ui.components.ImportDuplicateStrategy
+import com.panel.app.ui.components.ImportProgress
+import com.panel.app.ui.components.ImportReport
 import com.panel.app.data.model.RunningTaskInfo
 import com.panel.app.data.remote.OtpRequiredException
 import com.panel.app.data.remote.TwoFactorRequiredException
@@ -20,7 +26,7 @@ import com.panel.app.data.repository.PanelRepository
 import com.panel.app.data.security.CredentialCipher
 import com.panel.app.ui.screens.BottomNavScreen
 import com.panel.app.ui.screens.SegRuleStore
-import com.panel.app.script.LocalScriptBackupItem
+import com.panel.app.script.LocalRestoreMode
 import com.panel.app.script.LocalScriptFeature
 import com.panel.app.util.PanelUrl
 import com.panel.app.util.runSafely
@@ -111,7 +117,7 @@ data class MainUiState(
     /** 配置文件保存中，用于禁用保存按钮 */
     val isSavingConfig: Boolean = false,
     /** 是否信任自签名证书（默认开启，兼容局域网 HTTPS 面板） */
-    val allowInsecureTls: Boolean = true,
+    val allowInsecureTls: Boolean = false,
     /** 非空表示该面板开启了两步验证，等待用户输入动态验证码 */
     val otpPendingPanel: PanelInstance? = null,
     /** 非空表示自动重登已确认失败（密码错误等认证类原因，非网络），UI 应回到该面板的登录页 */
@@ -410,8 +416,8 @@ class MainViewModel @Inject constructor(
                 gson.fromJson<List<PanelInstance>>(cachedPanelsJson, listType)
             }.getOrNull().orEmpty().map {
                 it.copy(
-                    password = CredentialCipher.decrypt(it.password),
-                    token = CredentialCipher.decrypt(it.token)
+                    password = CredentialCipher.decryptOrNull(it.password),
+                    token = CredentialCipher.decryptOrNull(it.token)
                 )
             }
         } else emptyList()
@@ -435,7 +441,7 @@ class MainViewModel @Inject constructor(
         return MainUiState(
             isDarkTheme = isDark,
             isDevMode = isDev,
-            allowInsecureTls = prefs.getBoolean("allow_insecure_tls", true),
+            allowInsecureTls = prefs.getBoolean("allow_insecure_tls", false),
             runningCardAnim = runningCardAnim,
             isDatabaseReady = cachedPanels.isNotEmpty(),
             panels = cachedPanels,
@@ -482,10 +488,14 @@ class MainViewModel @Inject constructor(
             repository.panelsFlow.collect { panelList ->
                 // 彻底清理无账号密码且无 token 的虚假/历史残留面板
                 val validPanels = panelList.filter {
-                    !it.token.isNullOrEmpty() || (!it.username.isNullOrEmpty() && !it.password.isNullOrEmpty())
+                    CredentialCipher.isEncrypted(it.token) || CredentialCipher.isEncrypted(it.password) ||
+                        !it.token.isNullOrEmpty() || (!it.username.isNullOrEmpty() && !it.password.isNullOrEmpty())
                 }
                 if (validPanels.size != panelList.size) {
-                    panelList.filter { it.token.isNullOrEmpty() && it.username.isNullOrEmpty() && it.password.isNullOrEmpty() }
+                    panelList.filter {
+                        !CredentialCipher.isEncrypted(it.token) && !CredentialCipher.isEncrypted(it.password) &&
+                            it.token.isNullOrEmpty() && it.username.isNullOrEmpty() && it.password.isNullOrEmpty()
+                    }
                         .forEach { repository.deletePanel(it.id) }
                 }
 
@@ -549,6 +559,8 @@ class MainViewModel @Inject constructor(
     }
 
     fun selectTab(tab: BottomNavScreen) {
+        // 重复点击当前 Tab 不做任何事，避免整页无意义重组
+        if (_uiState.value.currentTab == tab) return
         _uiState.value = _uiState.value.copy(currentTab = tab)
     }
 
@@ -562,6 +574,10 @@ class MainViewModel @Inject constructor(
         val panels = _uiState.value.panels
         if (index in panels.indices) {
             val targetPanel = panels[index]
+            com.panel.app.data.logger.AppLogger.beginTrace(
+                "切换面板",
+                mapOf("目标面板" to targetPanel.name)
+            )
             setActivePanelId(targetPanel.id)
             val cached = readDiskCacheDirect(targetPanel.id)
             _uiState.value = _uiState.value.copy(
@@ -2215,9 +2231,19 @@ class MainViewModel @Inject constructor(
     }
 
     fun toggleDevMode(enabled: Boolean) {
+        // 状态没有变化时不重复提示（本地模式每次进控制台都弹"已开启"的根因）
+        if (_uiState.value.isDevMode == enabled) return
         prefs.edit { putBoolean("is_dev_mode", enabled) }
         com.panel.app.data.logger.AppLogger.isDevModeEnabled = enabled
         _uiState.value = _uiState.value.copy(isDevMode = enabled, toastMessage = if (enabled) "开发者模式已开启" else "开发者模式已关闭")
+    }
+
+    /** 进入调试控制台前静默确保记录已开启，不弹重复提示 */
+    fun ensureDevModeEnabled() {
+        if (_uiState.value.isDevMode) return
+        prefs.edit { putBoolean("is_dev_mode", true) }
+        com.panel.app.data.logger.AppLogger.isDevModeEnabled = true
+        _uiState.value = _uiState.value.copy(isDevMode = true)
     }
 
     fun updateRunningCardAnim(config: RunningCardAnimConfig) {
@@ -2311,11 +2337,15 @@ class MainViewModel @Inject constructor(
         includeEnvs: Boolean,
         includeScripts: Boolean,
         includeConfigs: Boolean,
-        includeLocalScripts: Boolean = false,
         includePanels: Boolean = false,
         includeEnvSegRules: Boolean = false,
+        includeLocalFiles: Boolean = false,
+        includeLocalTasks: Boolean = false,
+        includeLocalEnvs: Boolean = false,
+        includeLocalRunLogs: Boolean = false,
         onResult: (String?) -> Unit
     ) {
+        com.panel.app.data.logger.AppLogger.beginTrace("导出备份")
         viewModelScope.launch {
             val panel = getActivePanel()
             val adapter = repository.getAdapter(panel)
@@ -2352,10 +2382,22 @@ class MainViewModel @Inject constructor(
                 }
             } else emptyList()
 
-            // 本地脚本库：不经网络，直接读应用私有目录
-            val localScripts = if (includeLocalScripts) {
-                localScriptFeature.exportForBackup().orEmpty().map {
-                    BackupLocalScript(name = it.name, folder = it.folder, content = it.content)
+            // 新本地模式：工作区文件 / 任务 / 变量（文件读取下沉 IO）
+            val localFiles = if (includeLocalFiles) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    localScriptFeature.exportLocalFilesForBackup().orEmpty()
+                }
+            } else emptyList()
+            val localTasks = if (includeLocalTasks) {
+                localScriptFeature.exportLocalTasksForBackup().orEmpty()
+            } else emptyList()
+            val localEnvs = if (includeLocalEnvs) {
+                localScriptFeature.exportLocalEnvsForBackup().orEmpty()
+            } else emptyList()
+            // 运行日志默认不备份，仅在勾选时导出（文件可能较大，读取下沉 IO）
+            val localRunLogs = if (includeLocalRunLogs) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    localScriptFeature.exportLocalRunLogsForBackup().orEmpty()
                 }
             } else emptyList()
 
@@ -2395,16 +2437,22 @@ class MainViewModel @Inject constructor(
                     envs = envs,
                     scripts = scripts,
                     configFiles = configs,
-                    localScripts = localScripts,
                     panels = panels,
-                    envSegRules = envSegRules
+                    envSegRules = envSegRules,
+                    localFiles = localFiles,
+                    localTasks = localTasks,
+                    localEnvs = localEnvs,
+                    localRunLogs = localRunLogs
                 )
             )
         }
     }
 
-    /** 本地脚本库条目数（备份页展示）；未启用本地脚本能力时返回 null */
-    fun localScriptBackupCount(): Int? = localScriptFeature.backupCount()
+    /** 新本地模式：工作区文件数 / 任务数 / 变量数；standard 返回 null */
+    fun localBackupCounts(): Triple<Int, Int, Int>? = localScriptFeature.localBackupCounts()
+
+    /** 本地运行日志文件数（备份页展示）；standard 返回 null */
+    fun localRunLogBackupCount(): Int? = localScriptFeature.localRunLogCount()
 
     /** 旧版分段配置 key 前缀（v2 规则表为 rules_v2/bindings_v2；旧条目由 SegRuleStore 读取时迁移） */
     private val segRuleKeyPrefix = "seg_"
@@ -2426,9 +2474,12 @@ class MainViewModel @Inject constructor(
                 envs = backup.envs,
                 scripts = backup.scripts,
                 configFiles = backup.configFiles,
-                localScripts = backup.localScripts,
                 panels = backup.panels,
-                envSegRules = backup.envSegRules
+                envSegRules = backup.envSegRules,
+                localFiles = backup.localFiles,
+                localTasks = backup.localTasks,
+                localEnvs = backup.localEnvs,
+                localRunLogs = backup.localRunLogs
             )
         }
     }
@@ -2440,11 +2491,16 @@ class MainViewModel @Inject constructor(
         selectedEnvs: List<BackupEnv> = data.envs,
         selectedScripts: List<BackupScript> = data.scripts,
         selectedConfigs: List<BackupConfigFile> = data.configFiles,
-        selectedLocalScripts: List<BackupLocalScript> = data.localScripts,
         selectedPanels: List<BackupPanelInstance> = data.panels,
         selectedEnvSegRules: Map<String, String> = data.envSegRules,
+        selectedLocalFiles: List<BackupLocalFile> = data.localFiles,
+        selectedLocalTasks: List<BackupLocalTask> = data.localTasks,
+        selectedLocalEnvs: List<BackupLocalEnv> = data.localEnvs,
+        selectedLocalRunLogs: List<BackupLocalRunLog> = data.localRunLogs,
+        localRestoreMode: LocalRestoreMode = LocalRestoreMode.SKIP,
         onResult: (List<RestoreReport>, String?) -> Unit
     ) {
+        com.panel.app.data.logger.AppLogger.beginTrace("恢复备份")
         viewModelScope.launch {
             val adapter = repository.getAdapter(getActivePanel())
             val sourceType = data.sourcePanelType?.let { raw ->
@@ -2486,16 +2542,42 @@ class MainViewModel @Inject constructor(
             if (selectedConfigs.isNotEmpty()) {
                 adapter.restoreConfigFiles(selectedConfigs, sourceType).getOrNull()?.let { reports.add(it) }
             }
-            // 本地脚本库恢复：不经网络，直接写应用私有目录
-            if (selectedLocalScripts.isNotEmpty()) {
+            // 新本地模式：工作区 / 任务 / 变量（文件写入下沉 IO）
+            if (selectedLocalFiles.isNotEmpty()) {
                 if (localScriptFeature.enabled) {
-                    localScriptFeature.restoreFromBackup(selectedLocalScripts.map {
-                        LocalScriptBackupItem(name = it.name, folder = it.folder, content = it.content)
-                    })?.let { reports.add(it) }
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        localScriptFeature.restoreLocalFilesFromBackup(selectedLocalFiles, localRestoreMode)
+                    }?.let { reports.add(it) }
                 } else {
-                    reports.add(
-                        RestoreReport("本地脚本库", selectedLocalScripts.size, 0, selectedLocalScripts.size, emptyList())
-                    )
+                    reports.add(RestoreReport("本地工作区", selectedLocalFiles.size, 0, selectedLocalFiles.size, emptyList()))
+                }
+            }
+            if (selectedLocalTasks.isNotEmpty()) {
+                if (localScriptFeature.enabled) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        localScriptFeature.restoreLocalTasksFromBackup(selectedLocalTasks, localRestoreMode)
+                    }?.let { reports.add(it) }
+                } else {
+                    reports.add(RestoreReport("本地任务", selectedLocalTasks.size, 0, selectedLocalTasks.size, emptyList()))
+                }
+            }
+            if (selectedLocalEnvs.isNotEmpty()) {
+                if (localScriptFeature.enabled) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        localScriptFeature.restoreLocalEnvsFromBackup(selectedLocalEnvs, localRestoreMode)
+                    }?.let { reports.add(it) }
+                } else {
+                    reports.add(RestoreReport("本地变量", selectedLocalEnvs.size, 0, selectedLocalEnvs.size, emptyList()))
+                }
+            }
+            // 运行日志：同 runId 已存在则跳过，不覆盖现有历史
+            if (selectedLocalRunLogs.isNotEmpty()) {
+                if (localScriptFeature.enabled) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        localScriptFeature.restoreLocalRunLogsFromBackup(selectedLocalRunLogs)
+                    }?.let { reports.add(it) }
+                } else {
+                    reports.add(RestoreReport("本地运行日志", selectedLocalRunLogs.size, 0, selectedLocalRunLogs.size, emptyList()))
                 }
             }
             // 面板实例恢复：同类型同地址的已存在实例跳过，其余以新 id 插入
@@ -2757,25 +2839,135 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun saveScript(path: String, content: String) {
+    /**
+     * 批量导入远程脚本：逐文件创建/覆盖/改名，结束后只刷新一次脚本树。
+     * 不逐文件弹 Toast，结果统一交给 [ImportReport] 展示。
+     */
+    fun importScripts(
+        files: List<ImportedTextFile>,
+        targetDir: String,
+        strategy: ImportDuplicateStrategy,
+        onProgress: (ImportProgress) -> Unit,
+        onDone: (ImportReport) -> Unit
+    ) {
+        if (files.isEmpty()) {
+            onDone(ImportReport(emptyList(), emptyList(), emptyList()))
+            return
+        }
+        viewModelScope.launch {
+            val adapter = repository.getAdapter(getActivePanel())
+            val existing = _uiState.value.scriptTree.extractScriptFiles().toMutableSet()
+            val imported = mutableListOf<String>()
+            val skipped = mutableListOf<String>()
+            val failed = mutableListOf<Pair<String, String>>()
+
+            files.forEachIndexed { index, file ->
+                val cleanName = TextFileImporter.sanitizeFileName(
+                    file.fileName,
+                    TextFileImporter.REMOTE_SCRIPT_EXTENSIONS
+                )
+                if (cleanName == null) {
+                    failed += file.fileName to "文件名不合法或类型不支持"
+                    onProgress(ImportProgress(index + 1, files.size, file.fileName))
+                    return@forEachIndexed
+                }
+                val basePath = if (targetDir.isBlank()) {
+                    cleanName
+                } else {
+                    "${targetDir.trimEnd('/')}/$cleanName"
+                }
+                val targetPath = when {
+                    basePath !in existing -> basePath
+                    strategy == ImportDuplicateStrategy.SKIP -> {
+                        skipped += basePath
+                        onProgress(ImportProgress(index + 1, files.size, cleanName))
+                        return@forEachIndexed
+                    }
+                    strategy == ImportDuplicateStrategy.OVERWRITE -> basePath
+                    else -> uniqueImportPath(basePath, existing)
+                }
+
+                var res = try {
+                    if (targetPath in existing) {
+                        adapter.saveScript(targetPath, file.content)
+                    } else {
+                        adapter.createScript(targetPath, file.content)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+                // 脚本树缓存可能滞后：覆盖策略下创建报“已存在”时再尝试保存
+                if (res.isFailure && strategy == ImportDuplicateStrategy.OVERWRITE &&
+                    targetPath !in existing
+                ) {
+                    res = runCatching { adapter.saveScript(targetPath, file.content) }
+                        .getOrElse { Result.failure(it) }
+                }
+
+                if (res.isSuccess) {
+                    imported += targetPath
+                    existing += targetPath
+                } else {
+                    failed += targetPath to (res.exceptionOrNull()?.message ?: "写入失败")
+                }
+                onProgress(ImportProgress(index + 1, files.size, cleanName))
+            }
+
+            refreshPanelRemoteData(getActivePanel(), scopes = setOf(RefreshScope.SCRIPTS))
+            onDone(ImportReport(imported, skipped, failed))
+        }
+    }
+
+    /** 同名自动改名：name.js → name_1.js → name_2.js */
+    private fun uniqueImportPath(basePath: String, existing: Set<String>): String {
+        val slash = basePath.lastIndexOf('/')
+        val dot = basePath.lastIndexOf('.')
+        val hasExt = dot > slash
+        val stem = if (hasExt) basePath.substring(0, dot) else basePath
+        val ext = if (hasExt) basePath.substring(dot) else ""
+        var index = 1
+        while ("${stem}_$index$ext" in existing) index++
+        return "${stem}_$index$ext"
+    }
+
+    fun saveScript(
+        path: String,
+        content: String,
+        onComplete: ((Boolean, String) -> Unit)? = null
+    ) {
         // 防重复保存：按钮点击后到请求返回前忽略第二次点击
-        if (_uiState.value.savingScriptPath != null) return
+        if (_uiState.value.savingScriptPath != null) {
+            onComplete?.invoke(false, "正在保存，请稍候")
+            return
+        }
         _uiState.value = _uiState.value.copy(savingScriptPath = path)
         viewModelScope.launch {
             try {
                 val res = repository.getAdapter(getActivePanel()).saveScript(path, content)
                 if (res.isSuccess) {
+                    withContext(Dispatchers.IO) {
+                        ScriptDiskCache.save(context, path, content)
+                    }
                     // 同步回写脚本缓存，否则保存后退出再进入，读到的仍是旧内容
                     val updatedCache = _uiState.value.scriptViewerCache + (path to content)
                     _uiState.value = _uiState.value.copy(
                         scriptViewerCache = updatedCache,
                         toastMessage = "脚本 [$path] 保存成功！"
                     )
+                    onComplete?.invoke(true, "保存成功")
                 } else {
-                    _uiState.value = _uiState.value.copy(
-                        toastMessage = "保存失败: ${res.exceptionOrNull()?.message}"
-                    )
+                    val err = res.exceptionOrNull()?.message ?: "未知错误"
+                    _uiState.value = _uiState.value.copy(toastMessage = "保存失败: $err")
+                    onComplete?.invoke(false, err)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val err = e.message ?: "未知错误"
+                _uiState.value = _uiState.value.copy(toastMessage = "保存失败: $err")
+                onComplete?.invoke(false, err)
             } finally {
                 _uiState.value = _uiState.value.copy(savingScriptPath = null)
             }
@@ -2789,6 +2981,13 @@ class MainViewModel @Inject constructor(
             if (cached != null) {
                 onRead(cached)
                 return@launch
+            }
+            // 内存未命中时先展示磁盘缓存（尤其是大文件），再请求服务端刷新
+            val diskCached = withContext(Dispatchers.IO) {
+                ScriptDiskCache.load(context, path)
+            }
+            if (diskCached != null) {
+                onRead(diskCached)
             }
             _uiState.update {
                 it.copy(scriptViewerLoadingPath = path, scriptViewerErrorPath = null, scriptViewerError = null)
@@ -2815,18 +3014,38 @@ class MainViewModel @Inject constructor(
                             _uiState.update { it.copy(scriptViewerCache = updated, scriptViewerLoadingPath = null) }
                         }
                     } else {
+                        withContext(Dispatchers.IO) {
+                            ScriptDiskCache.invalidate(context, path)
+                        }
                         _uiState.update { it.copy(scriptViewerLoadingPath = null) }
+                    }
+                    if (content.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            ScriptDiskCache.save(context, path, content)
+                        }
                     }
                     onRead(content)
                 },
                 onFailure = { e ->
-                    _uiState.update {
-                        it.copy(
-                            scriptViewerLoadingPath = null,
-                            scriptViewerErrorPath = path,
-                            scriptViewerError = e.message ?: "未知错误",
-                            toastMessage = "脚本读取失败: ${e.message ?: "未知错误"}"
-                        )
+                    if (diskCached != null) {
+                        // 网络失败但本地有缓存：继续展示缓存内容，不清空编辑器
+                        _uiState.update {
+                            it.copy(
+                                scriptViewerLoadingPath = null,
+                                scriptViewerErrorPath = null,
+                                scriptViewerError = null,
+                                toastMessage = "网络请求失败，已显示本地缓存"
+                            )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                scriptViewerLoadingPath = null,
+                                scriptViewerErrorPath = path,
+                                scriptViewerError = e.message ?: "未知错误",
+                                toastMessage = "脚本读取失败: ${e.message ?: "未知错误"}"
+                            )
+                        }
                     }
                 }
             )

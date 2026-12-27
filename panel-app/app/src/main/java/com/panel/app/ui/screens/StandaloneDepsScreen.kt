@@ -8,6 +8,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.panel.app.ui.components.VerticalScrollbar
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -279,8 +281,13 @@ fun StandaloneDepsScreen(
                             }
                         }
                     } else {
+                        val listState = rememberLazyListState()
+                        Row(modifier = Modifier.fillMaxSize()) {
                         LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
+                            state = listState,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             contentPadding = PaddingValues(bottom = 16.dp)
                         ) {
@@ -424,6 +431,13 @@ fun StandaloneDepsScreen(
                                     }
                                 }
                             }
+                        }
+                        VerticalScrollbar(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .padding(vertical = 4.dp)
+                        )
                         }
                     }
                 }

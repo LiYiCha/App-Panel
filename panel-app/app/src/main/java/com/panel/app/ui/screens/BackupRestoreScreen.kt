@@ -25,13 +25,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.panel.app.data.backup.BackupConfigFile
 import com.panel.app.data.backup.BackupEnv
-import com.panel.app.data.backup.BackupLocalScript
+import com.panel.app.data.backup.BackupLocalEnv
+import com.panel.app.data.backup.BackupLocalFile
+import com.panel.app.data.backup.BackupLocalRunLog
+import com.panel.app.data.backup.BackupLocalTask
 import com.panel.app.data.backup.BackupPanelInstance
 import com.panel.app.data.backup.BackupScript
 import com.panel.app.data.backup.BackupTask
 import com.panel.app.data.backup.PreviewRestoreData
 import com.panel.app.data.backup.RestoreReport
 import com.panel.app.data.security.BackupCipher
+import com.panel.app.script.LocalRestoreMode
 import com.panel.app.ui.viewmodel.MainViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -61,7 +65,11 @@ fun BackupRestoreScreen(
     var includeEnvSegRules by remember { mutableStateOf(false) }
     var includeScripts by remember { mutableStateOf(false) }
     var includeConfigs by remember { mutableStateOf(false) }
-    var includeLocalScripts by remember { mutableStateOf(false) }
+    var includeLocalFiles by remember { mutableStateOf(true) }
+    var includeLocalTasks by remember { mutableStateOf(true) }
+    var includeLocalEnvs by remember { mutableStateOf(true) }
+    // 运行日志体积大，默认不备份
+    var includeLocalRunLogs by remember { mutableStateOf(false) }
     var includePanels by remember { mutableStateOf(false) }
     var isWorking by remember { mutableStateOf(false) }
     var reports by remember { mutableStateOf<List<RestoreReport>>(emptyList()) }
@@ -71,8 +79,10 @@ fun BackupRestoreScreen(
     var pendingImportJson by remember { mutableStateOf<String?>(null) }
     var importPasswordError by remember { mutableStateOf<String?>(null) }
 
-    // 本地脚本库条目数（standard 变体为 null，隐藏该类别）
-    val localScriptCount = remember { viewModel.localScriptBackupCount() }
+    // 新本地模式：工作区 / 任务 / 变量
+    val localCounts = remember { viewModel.localBackupCounts() }
+    // 本地运行日志数（standard 为 null，隐藏该类别）
+    val localRunLogCount = remember { viewModel.localRunLogBackupCount() }
     // 环境变量分段规则条目数
     val envSegCount = remember { viewModel.envSegBackupCount() }
 
@@ -83,7 +93,11 @@ fun BackupRestoreScreen(
     var selectedSegRules by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var selectedScripts by remember { mutableStateOf<List<BackupScript>>(emptyList()) }
     var selectedConfigs by remember { mutableStateOf<List<BackupConfigFile>>(emptyList()) }
-    var selectedLocalScripts by remember { mutableStateOf<List<BackupLocalScript>>(emptyList()) }
+    var selectedLocalFiles by remember { mutableStateOf<List<BackupLocalFile>>(emptyList()) }
+    var selectedLocalTasks by remember { mutableStateOf<List<BackupLocalTask>>(emptyList()) }
+    var selectedLocalEnvs by remember { mutableStateOf<List<BackupLocalEnv>>(emptyList()) }
+    var selectedLocalRunLogs by remember { mutableStateOf<List<BackupLocalRunLog>>(emptyList()) }
+    var localRestoreMode by remember { mutableStateOf(LocalRestoreMode.SKIP) }
     var selectedPanels by remember { mutableStateOf<List<BackupPanelInstance>>(emptyList()) }
 
     /** PBKDF2 + AES-GCM 加密与文件写入都比较重，统一下放到 IO 线程，避免卡住主线程 */
@@ -128,7 +142,10 @@ fun BackupRestoreScreen(
             selectedSegRules = data.envSegRules.entries.map { it.key to it.value }
             selectedScripts = data.scripts
             selectedConfigs = data.configFiles
-            selectedLocalScripts = data.localScripts
+            selectedLocalFiles = data.localFiles
+            selectedLocalTasks = data.localTasks
+            selectedLocalEnvs = data.localEnvs
+            selectedLocalRunLogs = data.localRunLogs
             selectedPanels = data.panels
         }
     }
@@ -141,7 +158,9 @@ fun BackupRestoreScreen(
             val password = exportPassword
             viewModel.buildBackup(
                 includeTasks, includeEnvs, includeScripts, includeConfigs,
-                includeLocalScripts, includePanels, includeEnvSegRules
+                includePanels, includeEnvSegRules,
+                includeLocalFiles, includeLocalTasks, includeLocalEnvs,
+                includeLocalRunLogs
             ) { json ->
                 if (json == null) {
                     isWorking = false
@@ -270,16 +289,45 @@ fun BackupRestoreScreen(
                                 subtitle = "脚本内容与目录结构",
                                 count = scriptCount
                             )
-                            if (localScriptCount != null) {
+                            if (localCounts != null) {
                                 HorizontalDivider()
                                 BackupCategoryRow(
-                                    checked = includeLocalScripts,
-                                    onCheckedChange = { includeLocalScripts = it },
-                                    icon = Icons.Default.Folder,
-                                    title = "本地脚本库",
-                                    subtitle = "脚本与文件夹（本机运行，不经面板）",
-                                    count = localScriptCount
+                                    checked = includeLocalFiles,
+                                    onCheckedChange = { includeLocalFiles = it },
+                                    icon = Icons.Default.FolderOpen,
+                                    title = "本地工作区文件",
+                                    subtitle = "项目 / 目录 / 文本文件（本机运行）",
+                                    count = localCounts.first
                                 )
+                                HorizontalDivider()
+                                BackupCategoryRow(
+                                    checked = includeLocalTasks,
+                                    onCheckedChange = { includeLocalTasks = it },
+                                    icon = Icons.Default.Task,
+                                    title = "本地任务",
+                                    subtitle = "定时 / 参数 / 通知配置",
+                                    count = localCounts.second
+                                )
+                                HorizontalDivider()
+                                BackupCategoryRow(
+                                    checked = includeLocalEnvs,
+                                    onCheckedChange = { includeLocalEnvs = it },
+                                    icon = Icons.Default.Tune,
+                                    title = "本地变量",
+                                    subtitle = "运行时注入的变量与密钥",
+                                    count = localCounts.third
+                                )
+                                if (localRunLogCount != null) {
+                                    HorizontalDivider()
+                                    BackupCategoryRow(
+                                        checked = includeLocalRunLogs,
+                                        onCheckedChange = { includeLocalRunLogs = it },
+                                        icon = Icons.Default.Description,
+                                        title = "本地运行日志",
+                                        subtitle = "任务历史运行输出（默认不备份，文件可能较大）",
+                                        count = localRunLogCount
+                                    )
+                                }
                             }
                             HorizontalDivider()
                             BackupCategoryRow(
@@ -308,7 +356,9 @@ fun BackupRestoreScreen(
                         Button(
                             onClick = {
                                 val anyChecked = includeTasks || includeEnvs || includeScripts || includeConfigs ||
-                                    includeLocalScripts || includePanels || includeEnvSegRules
+                                    includePanels || includeEnvSegRules ||
+                                    includeLocalFiles || includeLocalTasks || includeLocalEnvs ||
+                                    includeLocalRunLogs
                                 if (!anyChecked) {
                                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                                         Toast.makeText(context, "请至少勾选一项备份内容", Toast.LENGTH_SHORT).show()
@@ -353,6 +403,39 @@ fun BackupRestoreScreen(
                                 "来源: ${previewData?.sourcePanelName}",
                                 fontSize = 10.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                // 本地数据冲突策略（仅对本地工作区/任务/变量生效）
+                previewData?.takeIf {
+                    it.localFiles.isNotEmpty() || it.localTasks.isNotEmpty() || it.localEnvs.isNotEmpty()
+                }?.let {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "本地数据遇到同名项时：",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(
+                                    LocalRestoreMode.OVERWRITE to "覆盖本地",
+                                    LocalRestoreMode.COPY to "另存副本",
+                                    LocalRestoreMode.SKIP to "不恢复"
+                                ).forEach { (mode, label) ->
+                                    FilterChip(
+                                        selected = localRestoreMode == mode,
+                                        onClick = { localRestoreMode = mode },
+                                        label = { Text(label, fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                            Text(
+                                "也可以在下方逐项取消勾选，完全跳过某个文件。",
+                                fontSize = 9.sp,
+                                color = MaterialTheme.colorScheme.outline
                             )
                         }
                     }
@@ -459,22 +542,83 @@ fun BackupRestoreScreen(
                     }
                 }
 
-                // 本地脚本库选择
-                previewData?.takeIf { it.localScripts.isNotEmpty() }?.let { pd ->
+
+                // 本地工作区文件选择
+                previewData?.takeIf { it.localFiles.isNotEmpty() }?.let { pd ->
                     item {
                         SelectableItemList(
-                            items = pd.localScripts,
-                            selectedItems = selectedLocalScripts,
-                            onSelectAll = { selectedLocalScripts = pd.localScripts },
-                            onDeselectAll = { selectedLocalScripts = emptyList() },
+                            items = pd.localFiles,
+                            selectedItems = selectedLocalFiles,
+                            onSelectAll = { selectedLocalFiles = pd.localFiles },
+                            onDeselectAll = { selectedLocalFiles = emptyList() },
                             onToggleItem = { item, checked ->
-                                selectedLocalScripts = if (checked) selectedLocalScripts + item
-                                else selectedLocalScripts - item
+                                selectedLocalFiles = if (checked) selectedLocalFiles + item
+                                else selectedLocalFiles - item
                             },
-                            itemCount = pd.localScripts.size,
-                            selectedItemCount = selectedLocalScripts.size
-                        ) { script ->
-                            LocalScriptItemRow(script)
+                            itemCount = pd.localFiles.size,
+                            selectedItemCount = selectedLocalFiles.size
+                        ) { file ->
+                            LocalFileItemRow(file)
+                        }
+                    }
+                }
+
+                // 本地任务选择
+                previewData?.takeIf { it.localTasks.isNotEmpty() }?.let { pd ->
+                    item {
+                        SelectableItemList(
+                            items = pd.localTasks,
+                            selectedItems = selectedLocalTasks,
+                            onSelectAll = { selectedLocalTasks = pd.localTasks },
+                            onDeselectAll = { selectedLocalTasks = emptyList() },
+                            onToggleItem = { item, checked ->
+                                selectedLocalTasks = if (checked) selectedLocalTasks + item
+                                else selectedLocalTasks - item
+                            },
+                            itemCount = pd.localTasks.size,
+                            selectedItemCount = selectedLocalTasks.size
+                        ) { task ->
+                            LocalTaskItemRow(task)
+                        }
+                    }
+                }
+
+                // 本地变量选择
+                previewData?.takeIf { it.localEnvs.isNotEmpty() }?.let { pd ->
+                    item {
+                        SelectableItemList(
+                            items = pd.localEnvs,
+                            selectedItems = selectedLocalEnvs,
+                            onSelectAll = { selectedLocalEnvs = pd.localEnvs },
+                            onDeselectAll = { selectedLocalEnvs = emptyList() },
+                            onToggleItem = { item, checked ->
+                                selectedLocalEnvs = if (checked) selectedLocalEnvs + item
+                                else selectedLocalEnvs - item
+                            },
+                            itemCount = pd.localEnvs.size,
+                            selectedItemCount = selectedLocalEnvs.size
+                        ) { env ->
+                            LocalEnvItemRow(env)
+                        }
+                    }
+                }
+
+                // 本地运行日志选择
+                previewData?.takeIf { it.localRunLogs.isNotEmpty() }?.let { pd ->
+                    item {
+                        SelectableItemList(
+                            items = pd.localRunLogs,
+                            selectedItems = selectedLocalRunLogs,
+                            onSelectAll = { selectedLocalRunLogs = pd.localRunLogs },
+                            onDeselectAll = { selectedLocalRunLogs = emptyList() },
+                            onToggleItem = { item, checked ->
+                                selectedLocalRunLogs = if (checked) selectedLocalRunLogs + item
+                                else selectedLocalRunLogs - item
+                            },
+                            itemCount = pd.localRunLogs.size,
+                            selectedItemCount = selectedLocalRunLogs.size
+                        ) { entry ->
+                            LocalRunLogItemRow(entry)
                         }
                     }
                 }
@@ -517,8 +661,10 @@ fun BackupRestoreScreen(
                             onClick = {
                                 val hasSelection = selectedTasks.isNotEmpty() || selectedEnvs.isNotEmpty() ||
                                     selectedScripts.isNotEmpty() || selectedConfigs.isNotEmpty() ||
-                                    selectedLocalScripts.isNotEmpty() || selectedPanels.isNotEmpty() ||
-                                    selectedSegRules.isNotEmpty()
+                                    selectedPanels.isNotEmpty() ||
+                                    selectedSegRules.isNotEmpty() || selectedLocalFiles.isNotEmpty() ||
+                                    selectedLocalTasks.isNotEmpty() || selectedLocalEnvs.isNotEmpty() ||
+                                    selectedLocalRunLogs.isNotEmpty()
                                 if (!hasSelection) {
                                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                                         Toast.makeText(context, "请至少选择一项要恢复的内容", Toast.LENGTH_SHORT).show()
@@ -534,9 +680,13 @@ fun BackupRestoreScreen(
                                     selectedEnvs = selectedEnvs,
                                     selectedScripts = selectedScripts,
                                     selectedConfigs = selectedConfigs,
-                                    selectedLocalScripts = selectedLocalScripts,
                                     selectedPanels = selectedPanels,
                                     selectedEnvSegRules = selectedSegRules.toMap(),
+                                    selectedLocalFiles = selectedLocalFiles,
+                                    selectedLocalTasks = selectedLocalTasks,
+                                    selectedLocalEnvs = selectedLocalEnvs,
+                                    selectedLocalRunLogs = selectedLocalRunLogs,
+                                    localRestoreMode = localRestoreMode,
                                     onResult = { result, error ->
                                         isWorking = false
                                         if (error != null) {
@@ -882,14 +1032,60 @@ private fun ConfigItemRow(config: BackupConfigFile) {
 }
 
 @Composable
-private fun LocalScriptItemRow(script: BackupLocalScript) {
+private fun LocalFileItemRow(file: BackupLocalFile) {
     Column(modifier = Modifier.fillMaxWidth()) {
-        Text(script.name, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Text(file.path, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Text(
+            "${file.content.length} 字符",
+            fontSize = 10.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun LocalTaskItemRow(task: BackupLocalTask) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(task.name, fontSize = 12.sp, fontWeight = FontWeight.Medium)
         Text(
             buildString {
-                append(if (script.folder.isBlank()) "未分类" else "文件夹: ${script.folder}")
-                append(" · ${script.content.length} 字符")
+                append(task.scriptPath)
+                if (task.cron.isNotBlank()) append(" · ").append(task.cron)
+                if (task.enabled) append(" · 已启用")
             },
+            fontSize = 10.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun LocalEnvItemRow(env: BackupLocalEnv) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(env.name, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Text(
+            buildString {
+                append(if (env.secret) "密钥" else "变量")
+                append(" · ").append(if (env.enabled) "启用" else "停用")
+                if (env.remarks.isNotBlank()) append(" · ").append(env.remarks)
+            },
+            fontSize = 10.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun LocalRunLogItemRow(entry: BackupLocalRunLog) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(entry.runId, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Text(
+            "${entry.log.length} 字符 · 运行日志" +
+                if (entry.meta.isBlank()) "（无元数据）" else "（含元数据）",
             fontSize = 10.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

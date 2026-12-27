@@ -60,6 +60,10 @@ object ScriptRunBus {
             buffer.addLast(line)
         }
         _revision.value++
+        // 同步到开发者调试控制台：脚本 print / console.log 也属于运行日志，
+        // 不能只记录 HTTP 请求。AppLogger 内部会按开发者模式开关过滤。
+        val level = if (line.stream == OutputStream.STDERR) "ERROR" else "INFO"
+        externalLogger?.invoke(level, "ScriptOutput", line.text)
     }
 
     /** 运行中状态变更（暂停/继续）；仅对当前运行生效 */

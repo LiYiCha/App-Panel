@@ -16,11 +16,21 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
+import com.panel.app.BuildConfig
+import com.panel.app.data.logger.AppLogger
+import com.panel.app.data.logger.DebugSettings
 
 object NetworkClient {
 
+    /** 调试日志请求体最大采集字节数（超出不采集，避免大文件上传卡顿） */
+    private const val MAX_CAPTURE_REQUEST_BYTES = 64L * 1024
+
+    /** 调试日志响应体最大采集字节数（内存截断后展示，磁盘保存采集到的完整内容） */
+    private const val MAX_CAPTURE_RESPONSE_BYTES = 128L * 1024
+
     // 内存 CookieJar，用于自动维系白虎面板 BHToken 凭据与青龙会话
     private val cookieStore = ConcurrentHashMap<String, MutableList<Cookie>>()
+    private val cookieStoreLock = Any()
 
     // 记录遇到 404 的 GET 接口（如老版本青龙不支持的 /api/dashboard/runtime）加入黑名单，
     // 后续直接短路返回 404，不再发起实际网络请求和反复刷错误日志。
@@ -32,10 +42,10 @@ object NetworkClient {
 
     /**
      * 是否信任自签名/不受系统信任的证书。
-     * 默认开启以兼容局域网面板；关闭后使用 Android 系统默认的证书与主机名校验。
+     * 默认关闭；仅用户明确开启时兼容自签名证书。
      */
     @Volatile
-    var allowInsecureTls: Boolean = true
+    var allowInsecureTls: Boolean = false
         private set
 
     fun setAllowInsecureTls(value: Boolean) {
@@ -82,7 +92,7 @@ object NetworkClient {
         ?.replace(sensitiveHeader) { "${it.groupValues[1]}: ***" }
 
     /**
-     * 解决局域网自签名 SSL、明文 HTTP 以及自动维系 Session Cookie (DESIGN.md Section 2.3)
+     * 解决用户显式启用的自签名 TLS 兼容以及自动维系 Session Cookie。
      */
     val unsafeOkHttpClient: OkHttpClient by lazy {
         try {
@@ -95,8 +105,17 @@ object NetworkClient {
             val sslContext = SSLContext.getInstance("SSL")
             sslContext.init(null, trustAllCerts, SecureRandom())
 
-            val logging = HttpLoggingInterceptor().apply {
-                level = HttpLoggingInterceptor.Level.HEADERS
+            val logging = HttpLoggingInterceptor.Logger { message ->
+                android.util.Log.d("PanelHttp", redact(message) ?: message)
+            }.let { logger ->
+                HttpLoggingInterceptor(logger).apply {
+                    level = if (BuildConfig.DEBUG && AppLogger.isDevModeEnabled && DebugSettings.networkEnabled) {
+                        HttpLoggingInterceptor.Level.BASIC
+                    } else HttpLoggingInterceptor.Level.NONE
+                    redactHeader("Authorization")
+                    redactHeader("Cookie")
+                    redactHeader("Set-Cookie")
+                }
             }
 
             OkHttpClient.Builder()
@@ -104,13 +123,15 @@ object NetworkClient {
                 .hostnameVerifier { _, _ -> true }
                 .cookieJar(object : CookieJar {
                     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-                        val hostCookies = cookieStore.computeIfAbsent(url.host) { mutableListOf() }
-                        hostCookies.removeAll { c -> cookies.any { it.name == c.name } }
-                        hostCookies.addAll(cookies)
+                        synchronized(cookieStoreLock) {
+                            val hostCookies = cookieStore.computeIfAbsent(url.host) { mutableListOf() }
+                            hostCookies.removeAll { c -> cookies.any { it.name == c.name } }
+                            hostCookies.addAll(cookies)
+                        }
                     }
 
                     override fun loadForRequest(url: HttpUrl): List<Cookie> {
-                        return cookieStore[url.host] ?: emptyList()
+                        return synchronized(cookieStoreLock) { cookieStore[url.host]?.toList() ?: emptyList() }
                     }
                 })
                 .addInterceptor(logging)
@@ -128,16 +149,23 @@ object NetworkClient {
                             .build()
                     }
 
-                    val isDev = com.panel.app.data.logger.AppLogger.isDevModeEnabled
+                    val isDev = AppLogger.isDevModeEnabled
+                    val recordNetwork = isDev && DebugSettings.networkEnabled
+                    // 链路归因：操作开始后的窗口内发起的请求带上同一 traceId，
+                    // 无来源操作的请求保持 null，控制台显示「未关联操作」
+                    val traceId = com.panel.app.data.logger.AppLogger.currentTraceId()
+                    val captureBodies = recordNetwork && DebugSettings.bodiesEnabled
                     val start = System.currentTimeMillis()
                     var reqBodyStr: String? = null
-                    if (isDev) {
+                    var reqChars = 0
+                    if (captureBodies) {
                         try {
                             val body = req.body
-                            if (body != null && body.contentLength() in 1..8192) {
+                            if (body != null && body.contentLength() in 0..MAX_CAPTURE_REQUEST_BYTES) {
                                 val buffer = okio.Buffer()
                                 body.writeTo(buffer)
                                 reqBodyStr = buffer.readUtf8()
+                                reqChars = reqBodyStr?.length ?: 0
                             }
                         } catch (_: Exception) {}
                     }
@@ -148,10 +176,12 @@ object NetworkClient {
                         if (resp.code == 404 && req.method == "GET" && isBlacklistable404Endpoint(req.url.encodedPath)) {
                             notFoundEndpoints.add(endpointKey)
                         }
-                        if (isDev || !resp.isSuccessful) {
-                            val respSnippet = try {
-                                resp.peekBody(2048).string()
-                            } catch (_: Exception) { null }
+                        if (recordNetwork) {
+                            val respSnippet = if (captureBodies) {
+                                try {
+                                    resp.peekBody(MAX_CAPTURE_RESPONSE_BYTES).string()
+                                } catch (_: Exception) { null }
+                            } else null
                             // 200 但响应体是 HTML（SPA 兜底页/网关页）按错误记录
                             val htmlBody = respSnippet?.trimStart()?.let {
                                 it.startsWith("<!DOCTYPE", true) || it.startsWith("<html", true) || it.startsWith("<?xml", true)
@@ -164,7 +194,10 @@ object NetworkClient {
                                 durationMs = duration,
                                 requestBody = redact(reqBodyStr),
                                 responseBody = redact(respSnippet),
-                                forceError = htmlBody
+                                forceError = htmlBody,
+                                traceId = traceId,
+                                requestChars = reqChars,
+                                responseChars = respSnippet?.length ?: 0
                             )
                         }
                         resp
@@ -176,7 +209,9 @@ object NetworkClient {
                             code = 0,
                             durationMs = duration,
                             requestBody = redact(reqBodyStr),
-                            error = redact(t.message ?: t.javaClass.simpleName)
+                            error = redact(t.message ?: t.javaClass.simpleName),
+                            traceId = traceId,
+                            requestChars = reqChars
                         )
                         throw t
                     }
@@ -302,19 +337,21 @@ object NetworkClient {
     }
 
     fun injectCookie(host: String, name: String, value: String) {
-        val list = cookieStore.computeIfAbsent(host) { mutableListOf() }
-        list.removeAll { it.name == name }
-        list.add(
-            Cookie.Builder()
-                .name(name)
-                .value(value)
-                .domain(host)
-                .path("/")
-                .build()
-        )
+        synchronized(cookieStoreLock) {
+            val list = cookieStore.computeIfAbsent(host) { mutableListOf() }
+            list.removeAll { it.name == name }
+            list.add(
+                Cookie.Builder()
+                    .name(name)
+                    .value(value)
+                    .domain(host)
+                    .path("/")
+                    .build()
+            )
+        }
     }
 
     fun getCookie(host: String, name: String): String? {
-        return cookieStore[host]?.firstOrNull { it.name == name }?.value
+        return synchronized(cookieStoreLock) { cookieStore[host]?.firstOrNull { it.name == name }?.value }
     }
 }

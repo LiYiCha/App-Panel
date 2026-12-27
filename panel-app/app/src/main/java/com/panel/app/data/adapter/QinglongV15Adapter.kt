@@ -510,13 +510,26 @@ class QinglongV15Adapter(
         }.sortedByDescending { it.lastExecutionTimeLong }
 
         val historyLists = coroutineScope {
-            executedCrons.take(12).map { cron ->
+            val targets = executedCrons.take(12)
+            val results = ArrayList<List<TaskInstanceRecord>>(targets.size)
+            // 先用第一个任务探测多实例接口能力：老版本只需 1 次 404 就能标记缺失，
+            // 避免执行历史页首次加载就并发打出十几个相同 404
+            targets.firstOrNull()?.let { first ->
+                val cid = QinglongApiHelpers.cleanId(first.id)
+                results.add(
+                    cid?.let { loadTaskInstances(it, first).getOrNull().orEmpty() } ?: emptyList()
+                )
+            }
+            val rest = targets.drop(1).map { cron ->
                 async {
                     val cid = QinglongApiHelpers.cleanId(cron.id)
                         ?: return@async emptyList<TaskInstanceRecord>()
-                    loadTaskInstances(cid).getOrNull() ?: emptyList()
+                    // 复用上面已取到的任务元数据，避免每个任务再拉一次 /api/crons
+                    loadTaskInstances(cid, cron).getOrNull() ?: emptyList()
                 }
             }.awaitAll()
+            results.addAll(rest)
+            results
         }
         historyLists.forEach { list ->
             list.forEach { rec ->
@@ -554,11 +567,18 @@ class QinglongV15Adapter(
         return Result.success(records)
     }
 
-    private suspend fun loadTaskInstances(cronId: String): Result<List<TaskInstanceRecord>> {
+    /**
+     * 读取单个任务的运行记录。
+     * @param knownCron 已从任务列表拿到的元数据；批量场景传入可避免重复请求 /api/crons
+     */
+    private suspend fun loadTaskInstances(
+        cronId: String,
+        knownCron: QlCronItem? = null
+    ): Result<List<TaskInstanceRecord>> {
         val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
 
         // 预查该任务元数据（名称与最后运行时长），用于兜底与丰富展示
-        val targetCron = runCatching {
+        val targetCron = knownCron ?: runCatching {
             val cronsResp = api.getCrons(getAuthHeader(), null).unwrap("获取任务列表失败").getOrNull()
             parseCronArray(cronsResp?.data).firstOrNull { QinglongApiHelpers.cleanId(it.id) == cronId }
         }.getOrNull()
@@ -571,10 +591,15 @@ class QinglongV15Adapter(
         } else runCatching {
             val resp = api.getCronInstances(getAuthHeader(), cronId)
             val envelope = resp.unwrap("获取运行实例失败").getOrElse {
-                // SPA 兜底页 = 该青龙版本没有此接口，永久跳过后续调用
-                if (isSpaFallbackError(it)) {
-                    instancesUnsupported = true
-                    recordCapability("缺失", "api/crons/{id}/instances")
+                // 老版本青龙没有多实例接口：SPA 兜底页或明确的 HTTP 404 都视为端点缺失。
+                // 写入持久化能力表后，任务详情/执行历史后续连请求都不再发，避免反复 404。
+                if (isEndpointMissing(it)) {
+                    endpointProbeMutex.withLock {
+                        if (!instancesUnsupported) {
+                            instancesUnsupported = true
+                            recordCapability("缺失", INSTANCES_EP)
+                        }
+                    }
                 }
                 instancesErr = it
                 return@runCatching emptyList()
@@ -1676,10 +1701,19 @@ class QinglongV15Adapter(
     private fun isSpaFallbackError(t: Throwable?): Boolean =
         t?.message?.trimStart()?.startsWith("<!DOCTYPE", ignoreCase = true) == true
 
+    /** 端点不存在：SPA 兜底页，或老版本直接返回 HTTP 404 */
+    private fun isEndpointMissing(t: Throwable?): Boolean =
+        isSpaFallbackError(t) ||
+            (t as? ApiError)?.code == 404 ||
+            t?.message?.contains("HTTP 404") == true
+
     // ---------------------------------------------------------------- 版本能力统计（供后续适配参考）
     // 缺失=接口不存在（SPA 兜底），异常=接口存在但服务端报错。持久化在 companion 能力表，
     // 并按天输出到开发者控制台（TAG=QL_CAPS，key 按面板区分）。
     private val capsMutex = Mutex()
+
+    /** 端点缺失标记只记录一次，避免并发请求同时探测版本号产生额外请求 */
+    private val endpointProbeMutex = Mutex()
 
     private suspend fun recordCapability(kind: String, endpoint: String) {
         capsMutex.withLock {

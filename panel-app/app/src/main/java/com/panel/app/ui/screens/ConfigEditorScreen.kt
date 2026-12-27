@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.panel.app.ui.components.VerticalScrollbar
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -145,44 +147,53 @@ fun ConfigEditorScreen(
             ) {
                 // 行号与正文共用同一个滚动容器：滚动天然同步，行号严格对齐，
                 // 同时为输入区提供"内容高度自适应"的测量环境
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(editorScrollState)
-                ) {
-                    Row(
+                Row(modifier = Modifier.fillMaxSize()) {
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 8.dp)
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(editorScrollState)
                     ) {
-                        Text(
-                            text = lineNumbersText,
-                            fontSize = 11.sp,
-                            lineHeight = editorLineHeight,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                            textAlign = TextAlign.End,
+                        Row(
                             modifier = Modifier
-                                .width(36.dp)
-                                .padding(horizontal = 6.dp)
-                        )
-
-                        BasicTextField(
-                            value = editorContent,
-                            onValueChange = { if (isEditable) editorContent = it },
-                            readOnly = !isEditable,
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 8.dp),
-                            textStyle = TextStyle(
-                                fontFamily = FontFamily.Monospace,
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = lineNumbersText,
                                 fontSize = 11.sp,
                                 lineHeight = editorLineHeight,
-                                color = MaterialTheme.colorScheme.onSurface
-                            ),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary)
-                        )
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                textAlign = TextAlign.End,
+                                modifier = Modifier
+                                    .width(36.dp)
+                                    .padding(horizontal = 6.dp)
+                            )
+
+                            BasicTextField(
+                                value = editorContent,
+                                onValueChange = { if (isEditable) editorContent = it },
+                                readOnly = !isEditable,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp),
+                                textStyle = TextStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    lineHeight = editorLineHeight,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary)
+                            )
+                        }
                     }
+                    VerticalScrollbar(
+                        state = editorScrollState,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .padding(vertical = 4.dp)
+                    )
                 }
             }
         }
@@ -230,8 +241,13 @@ fun ConfigEditorScreen(
                         }
                     }
                 } else {
+                    val fileListState = rememberLazyListState()
+                    Row(modifier = Modifier.fillMaxSize()) {
                     LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
+                        state = fileListState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         contentPadding = PaddingValues(bottom = 16.dp)
                     ) {
@@ -343,6 +359,13 @@ fun ConfigEditorScreen(
                                 }
                             }
                         }
+                    }
+                    VerticalScrollbar(
+                        state = fileListState,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .padding(vertical = 4.dp)
+                    )
                     }
                 }
             }

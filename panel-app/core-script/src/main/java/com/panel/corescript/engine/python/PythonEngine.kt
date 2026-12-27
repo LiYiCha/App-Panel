@@ -11,6 +11,7 @@ import com.panel.corescript.engine.ScriptLang
 import com.panel.corescript.engine.ScriptRunListener
 import com.panel.corescript.engine.ScriptRunRequest
 import com.panel.corescript.engine.ScriptSession
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -52,7 +53,8 @@ class PythonEngine(context: Context) : ScriptEngine {
                     OutputStream.STDOUT,
                     OutputStream.STDERR,
                     StopFlag { stopFlag.get() },
-                    pauseFlag
+                    pauseFlag,
+                    JSONObject(request.env).toString()
                 ).toInt()
                 when {
                     exitCode == 0 -> exitKind = ExitKind.SUCCESS

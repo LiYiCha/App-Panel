@@ -46,4 +46,8 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp)
     implementation(libs.quickjs.kt)
+    testImplementation(libs.junit)
+    testImplementation(libs.okhttp.mockwebserver)
+    // Android 的 org.json 在 JVM 单测里是空实现，补一份真实实现供依赖锁测试使用
+    testImplementation("org.json:json:20240303")
 }
