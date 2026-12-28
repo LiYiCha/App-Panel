@@ -1009,7 +1009,7 @@ private fun AccessLogRow(log: LanAccessLog) {
             }
             Text(
                 buildString {
-                    append(log.timeText)
+                    append(LanEnvReceiverServer.formatDisplayTime(log.timestampMs, log.timeText))
                     if (log.detail.isNotBlank()) append(" · ").append(log.detail)
                 },
                 fontSize = 10.sp,
@@ -1062,7 +1062,7 @@ private fun HistoryRecordRow(
                     else -> if (rec.mode == "merge") "变量·合并" else "变量·覆盖"
                 }
                 Text(
-                    text = "${rec.timeText} · ${rec.targetLabel} · 来自 ${rec.senderIp} · $modeText",
+                    text = "${LanEnvReceiverServer.formatDisplayTime(rec.timestampMs, rec.timeText)} · ${rec.targetLabel} · 来自 ${rec.senderIp} · $modeText",
                     fontSize = 10.sp,
                     style = TextStyle(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1179,7 +1179,7 @@ private fun PendingItemRow(
                     )
                 }
                 Text(
-                    text = "${item.timeText} · ${item.senderIp}",
+                    text = "${LanEnvReceiverServer.formatDisplayTime(item.timestampMs, item.timeText)} · ${item.senderIp}",
                     fontSize = 10.sp,
                     style = TextStyle(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1353,7 +1353,7 @@ private fun LanFileCodeViewerPage(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            "来自 ${batch.senderIp} · ${batch.timeText} · 可编辑",
+                            "来自 ${batch.senderIp} · ${LanEnvReceiverServer.formatDisplayTime(batch.timestampMs, batch.timeText)} · 可编辑",
                             fontSize = 10.sp,
                             style = TextStyle(fontFeatureSettings = "tnum"),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1717,7 +1717,7 @@ private fun LanPendingEditDialog(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        "来源 ${item.senderIp} · ${item.timeText}",
+                        "来源 ${item.senderIp} · ${LanEnvReceiverServer.formatDisplayTime(item.timestampMs, item.timeText)}",
                         fontSize = 10.sp,
                         style = TextStyle(fontFeatureSettings = "tnum"),
                         color = MaterialTheme.colorScheme.onSurfaceVariant

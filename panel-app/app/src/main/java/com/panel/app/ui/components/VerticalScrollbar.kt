@@ -44,6 +44,37 @@ import kotlin.math.roundToInt
  * - 整条 16dp 轨道均可点击跳转或按住平滑拖拽，pointerInput 不会因列表动态加载而中断；
  * - 滚动/拖动时高亮并微加宽，静止后柔和淡出至低透明度以便随时抓取。
  */
+private class MeasuredHeightCache {
+    val heights = HashMap<Int, Int>()
+    val keys = HashMap<Int, Any>()
+    var sum: Long = 0L
+
+    fun clear() {
+        heights.clear()
+        keys.clear()
+        sum = 0L
+    }
+
+    fun record(index: Int, key: Any, heightPx: Int) {
+        if (heightPx <= 0) return
+        val prevKey = keys[index]
+        if (prevKey != null && prevKey != key) {
+            // 同索引对应的 item key 发生变化（搜索过滤/重排），清空旧缓存避免脏高度残留
+            clear()
+        }
+        val prevHeight = heights.put(index, heightPx)
+        if (prevHeight != null) {
+            sum += (heightPx - prevHeight).toLong()
+        } else {
+            sum += heightPx.toLong()
+        }
+        keys[index] = key
+    }
+
+    val count: Int get() = heights.size
+    fun heightOf(index: Int): Int? = heights[index]
+}
+
 @Composable
 fun VerticalScrollbar(
     state: LazyListState,
@@ -54,16 +85,53 @@ fun VerticalScrollbar(
 
     val layoutInfo = state.layoutInfo
     val total = layoutInfo.totalItemsCount
-    val visible = layoutInfo.visibleItemsInfo.size
-    if (total <= 0 || visible <= 0) return
+    val visibleItems = layoutInfo.visibleItemsInfo
+    if (total <= 0 || visibleItems.isEmpty()) return
 
-    val firstInfo = layoutInfo.visibleItemsInfo.firstOrNull()
-    val firstIndex = firstInfo?.index ?: 0
-    val itemSize = firstInfo?.size?.coerceAtLeast(1) ?: 1
-    val subOffset = (firstInfo?.let { -it.offset.toFloat() / itemSize } ?: 0f).coerceIn(0f, 1f)
-    val scrollableItems = (total - visible).coerceAtLeast(1).toFloat()
-    val progress = ((firstIndex + subOffset) / scrollableItems).coerceIn(0f, 1f)
-    val thumbFraction = (visible.toFloat() / total).coerceIn(0.08f, 0.85f)
+    val spacing = layoutInfo.mainAxisItemSpacing.coerceAtLeast(0)
+    val viewportPx = (layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset).coerceAtLeast(1)
+
+    // 缓存已测量条目的像素高度（含 spacing）并校验 key，O(1) 维护总和，避免换行日志/分组折叠导致滑块跳变
+    val heightCache = remember(state) { MeasuredHeightCache() }
+    val needsReset = total < heightCache.count || visibleItems.any { item ->
+        val prevKey = heightCache.keys[item.index]
+        prevKey != null && prevKey != item.key
+    }
+    if (needsReset) {
+        heightCache.clear()
+    }
+    for (item in visibleItems) {
+        heightCache.record(item.index, item.key, item.size + spacing)
+    }
+
+    val measuredCount = heightCache.count
+    val measuredSum = heightCache.sum
+    val avgItemPx = if (measuredCount > 0) {
+        (measuredSum.toFloat() / measuredCount).coerceAtLeast(1f)
+    } else {
+        (visibleItems.sumOf { it.size + spacing }.toFloat() / visibleItems.size).coerceAtLeast(1f)
+    }
+
+    val paddingPx = (layoutInfo.beforeContentPadding + layoutInfo.afterContentPadding).toFloat()
+    val unknownCount = (total - measuredCount).coerceAtLeast(0)
+    val estimatedTotalPx = (measuredSum.toFloat() + unknownCount * avgItemPx + paddingPx - spacing)
+        .coerceAtLeast(viewportPx.toFloat())
+    val maxScrollPx = (estimatedTotalPx - viewportPx).coerceAtLeast(1f)
+
+    val firstInfo = visibleItems.first()
+    val firstIndex = firstInfo.index
+    var offsetBeforeFirst = layoutInfo.beforeContentPadding.toFloat()
+    for (i in 0 until firstIndex) {
+        offsetBeforeFirst += heightCache.heightOf(i)?.toFloat() ?: avgItemPx
+    }
+    val currentScrollPx = (offsetBeforeFirst - firstInfo.offset).coerceAtLeast(0f)
+
+    val progress = when {
+        !state.canScrollBackward -> 0f
+        !state.canScrollForward -> 1f
+        else -> (currentScrollPx / maxScrollPx).coerceIn(0f, 1f)
+    }
+    val thumbFraction = (viewportPx.toFloat() / estimatedTotalPx).coerceIn(0.06f, 0.85f)
 
     val scope = rememberCoroutineScope()
     ScrollbarTrack(
@@ -71,9 +139,31 @@ fun VerticalScrollbar(
         progress = progress,
         isScrolling = state.isScrollInProgress,
         onSeekFraction = { frac ->
-            val maxIdx = (total - 1).coerceAtLeast(0)
-            val targetIdx = (frac * (total - visible).coerceAtLeast(1)).roundToInt().coerceIn(0, maxIdx)
-            scope.launch { state.scrollToItem(targetIdx) }
+            scope.launch {
+                when {
+                    frac <= 0.005f -> state.scrollToItem(0, 0)
+                    frac >= 0.995f -> {
+                        state.scrollToItem((total - 1).coerceAtLeast(0))
+                        state.dispatchRawDelta(Float.MAX_VALUE)
+                    }
+                    else -> {
+                        val targetPx = (frac * maxScrollPx).coerceAtLeast(0f)
+                        var acc = layoutInfo.beforeContentPadding.toFloat()
+                        var targetIdx = 0
+                        var targetOffset = 0
+                        for (i in 0 until total) {
+                            val itemH = heightCache.heightOf(i)?.toFloat() ?: avgItemPx
+                            if (acc + itemH > targetPx || i == total - 1) {
+                                targetIdx = i
+                                targetOffset = (targetPx - acc).roundToInt().coerceAtLeast(0)
+                                break
+                            }
+                            acc += itemH
+                        }
+                        state.scrollToItem(targetIdx, targetOffset)
+                    }
+                }
+            }
         },
         modifier = modifier
     )

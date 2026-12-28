@@ -358,121 +358,126 @@ fun LogPage(
                             fontSize = 13.sp
                         )
                     }
-                    else -> Box(Modifier.fillMaxSize()) {
-                        SelectionContainer(
+                    else -> Row(Modifier.fillMaxSize()) {
+                        Box(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .pointerInput(Unit) {
-                                    detectTransformGestures { _, _, zoom, _ ->
-                                        if (kotlin.math.abs(zoom - 1f) > 0.02f) updateFontSize(fontSizeSp * zoom)
+                                .weight(1f)
+                                .fillMaxHeight()
+                        ) {
+                            SelectionContainer(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(Unit) {
+                                        detectTransformGestures { _, _, zoom, _ ->
+                                            if (kotlin.math.abs(zoom - 1f) > 0.02f) updateFontSize(fontSizeSp * zoom)
+                                        }
+                                    }
+                            ) {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    state = listState,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    itemsIndexed(filtered, key = { _, item -> item.first }) { _, item ->
+                                        val originalIndex = item.first
+                                        val line = item.second
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 1.dp)
+                                        ) {
+                                            if (line.time != null) {
+                                                // 时间列只做展示：移出选择范围，自由复制只带走日志正文
+                                                DisableSelection {
+                                                    Text(
+                                                        line.time,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = maxOf(8f, fontSizeSp - 1f).sp,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                                        modifier = Modifier
+                                                            .width(58.dp)
+                                                            .clearAndSetSemantics { }
+                                                    )
+                                                }
+                                            } else if (showLineNumbers) {
+                                                // 行号列同理，避免复制结果混入序号
+                                                DisableSelection {
+                                                    Text(
+                                                        "${originalIndex + 1}".padStart(4, ' '),
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = maxOf(8f, fontSizeSp - 1f).sp,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                                        modifier = Modifier
+                                                            .width(36.dp)
+                                                            .clearAndSetSemantics { }
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = highlight(line.text, searchQuery),
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = fontSizeSp.sp,
+                                                color = when {
+                                                    line.text.contains("error", true) || line.text.contains("failed", true) ->
+                                                        MaterialTheme.colorScheme.error
+                                                    line.text.contains("success", true) || line.text.contains("done", true) ->
+                                                        MaterialTheme.colorScheme.primary
+                                                    line.text.contains("warn", true) -> MaterialTheme.colorScheme.tertiary
+                                                    else -> MaterialTheme.colorScheme.onSurface
+                                                },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
                                     }
                                 }
-                        ) {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            state = listState,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            itemsIndexed(filtered, key = { _, item -> item.first }) { _, item ->
-                                val originalIndex = item.first
-                                val line = item.second
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 1.dp)
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(bottom = 16.dp, end = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                SmallFloatingActionButton(
+                                    onClick = { scope.launch { listState.animateScrollToItem(0) } },
+                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(36.dp)
                                 ) {
-                                    if (line.time != null) {
-                                        // 时间列只做展示：移出选择范围，自由复制只带走日志正文
-                                        DisableSelection {
-                                            Text(
-                                                line.time,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = maxOf(8f, fontSizeSp - 1f).sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                                modifier = Modifier
-                                                    .width(58.dp)
-                                                    .clearAndSetSemantics { }
-                                            )
-                                        }
-                                    } else if (showLineNumbers) {
-                                        // 行号列同理，避免复制结果混入序号
-                                        DisableSelection {
-                                            Text(
-                                                "${originalIndex + 1}".padStart(4, ' '),
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = maxOf(8f, fontSizeSp - 1f).sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                                                modifier = Modifier
-                                                    .width(36.dp)
-                                                    .clearAndSetSemantics { }
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        text = highlight(line.text, searchQuery),
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = fontSizeSp.sp,
-                                        color = when {
-                                            line.text.contains("error", true) || line.text.contains("failed", true) ->
-                                                MaterialTheme.colorScheme.error
-                                            line.text.contains("success", true) || line.text.contains("done", true) ->
-                                                MaterialTheme.colorScheme.primary
-                                            line.text.contains("warn", true) -> MaterialTheme.colorScheme.tertiary
-                                            else -> MaterialTheme.colorScheme.onSurface
-                                        },
-                                        modifier = Modifier.weight(1f)
+                                    Icon(
+                                        Icons.Default.KeyboardArrowUp,
+                                        contentDescription = "回到顶部",
+                                        modifier = Modifier.size(20.dp)
                                     )
+                                }
+                                SmallFloatingActionButton(
+                                    onClick = {
+                                        scope.launch {
+                                            if (filtered.isNotEmpty()) {
+                                                listState.animateScrollToItem(filtered.size - 1)
+                                            }
+                                        }
+                                    },
+                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.KeyboardArrowDown,
+                                        contentDescription = "滚到底部",
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
-                        }
-                    }
-                    VerticalScrollbar(
-                        state = listState,
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .fillMaxHeight()
-                            .padding(vertical = 4.dp)
-                    )
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(bottom = 16.dp, end = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        SmallFloatingActionButton(
-                            onClick = { scope.launch { listState.animateScrollToItem(0) } },
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.KeyboardArrowUp,
-                                contentDescription = "回到顶部",
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        SmallFloatingActionButton(
-                            onClick = {
-                                scope.launch {
-                                    if (filtered.isNotEmpty()) {
-                                        listState.animateScrollToItem(filtered.size - 1)
-                                    }
-                                }
-                            },
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.KeyboardArrowDown,
-                                contentDescription = "滚到底部",
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
+                        VerticalScrollbar(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .padding(vertical = 4.dp)
+                        )
                     }
                 }
             }
         }
     }
-}
 }
 
 private fun highlight(text: String, query: String) = buildAnnotatedString {

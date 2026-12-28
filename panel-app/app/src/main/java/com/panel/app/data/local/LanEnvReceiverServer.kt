@@ -2,6 +2,7 @@ package com.panel.app.data.local
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import androidx.annotation.Keep
 import com.google.gson.Gson
 import com.panel.app.data.security.CredentialCipher
@@ -24,6 +25,9 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.Calendar
 import kotlin.math.ln
 import kotlin.random.Random
 
@@ -289,20 +293,23 @@ sealed class LanPendingItem {
     abstract val id: String
     abstract val timeText: String
     abstract val senderIp: String
+    abstract val timestampMs: Long
 
     data class EnvBatch(
         override val id: String,
         override val timeText: String,
         override val senderIp: String,
         val mode: String,
-        val envs: List<LanEnvPayload>
+        val envs: List<LanEnvPayload>,
+        override val timestampMs: Long = 0L
     ) : LanPendingItem()
 
     data class FileBatch(
         override val id: String,
         override val timeText: String,
         override val senderIp: String,
-        val files: List<LanFilePayload>
+        val files: List<LanFilePayload>,
+        override val timestampMs: Long = 0L
     ) : LanPendingItem()
 }
 
@@ -316,7 +323,8 @@ data class LanReceiveRecord(
     val updated: Int,
     val targetLabel: String = "本地模式",
     /** 保留原始/编辑后的内存载荷，支持在「已处理」历史中再次导入到其他面板或本地模式 */
-    val payload: LanPendingItem? = null
+    val payload: LanPendingItem? = null,
+    val timestampMs: Long = 0L
 )
 
 /** 局域网访问与测试连接日志（不记录明文变量值与配对码） */
@@ -326,7 +334,8 @@ data class LanAccessLog(
     val clientIp: String,
     val action: String,
     val statusCode: Int,
-    val detail: String = ""
+    val detail: String = "",
+    val timestampMs: Long = 0L
 )
 
 data class LanReceiverState(
@@ -376,11 +385,21 @@ object LanEnvReceiverServer {
     private val workerPool = Executors.newCachedThreadPool { r ->
         Thread(r, "LanEnvWorker").apply { isDaemon = true }
     }
-    private val persistPool = Executors.newSingleThreadExecutor { r ->
+    private const val TAG = "LanEnvReceiverServer"
+    private const val PERSIST_DEBOUNCE_MS = 300L
+    private val persistPool = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "LanEnvPersist").apply { isDaemon = true }
     }
+    @Volatile private var pendingPersistTask: ScheduledFuture<*>? = null
+    private val persistLock = Any()
     private val acceptLock = Any()
     private val importLock = Any()
+
+    @Keep
+    private data class PersistedLanPending(
+        val envPayload: LanPendingItem.EnvBatch? = null,
+        val filePayload: LanPendingItem.FileBatch? = null
+    )
 
     @Keep
     private data class PersistedLanRecord(
@@ -393,17 +412,33 @@ object LanEnvReceiverServer {
         val updated: Int = 0,
         val targetLabel: String = "本地模式",
         val envPayload: LanPendingItem.EnvBatch? = null,
-        val filePayload: LanPendingItem.FileBatch? = null
+        val filePayload: LanPendingItem.FileBatch? = null,
+        val timestampMs: Long = 0L
     )
 
     @Keep
     private data class PersistedLanState(
-        val version: Int = 1,
+        val version: Int = 2,
+        val pendingItems: List<PersistedLanPending> = emptyList(),
+        // 兼容 v1 拆分字段，读取时作为兜底
         val pendingEnvs: List<LanPendingItem.EnvBatch> = emptyList(),
         val pendingFiles: List<LanPendingItem.FileBatch> = emptyList(),
         val records: List<PersistedLanRecord> = emptyList(),
         val accessLogs: List<LanAccessLog> = emptyList()
     )
+
+    fun formatDisplayTime(timestampMs: Long, fallback: String): String =
+        formatLanTime(timestampMs, fallback)
+
+    private fun formatLanTime(timestampMs: Long, fallback: String): String {
+        if (timestampMs <= 0L) return fallback
+        val nowCal = Calendar.getInstance()
+        val targetCal = Calendar.getInstance().apply { timeInMillis = timestampMs }
+        val sameDay = nowCal.get(Calendar.YEAR) == targetCal.get(Calendar.YEAR) &&
+            nowCal.get(Calendar.DAY_OF_YEAR) == targetCal.get(Calendar.DAY_OF_YEAR)
+        val pattern = if (sameDay) "HH:mm:ss" else "MM-dd HH:mm"
+        return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(timestampMs))
+    }
 
     private data class AuthFailureTracker(var failCount: Int = 0, var lockedUntilMs: Long = 0L)
     private val authFailures = ConcurrentHashMap<String, AuthFailureTracker>()
@@ -462,10 +497,20 @@ object LanEnvReceiverServer {
             val json = CredentialCipher.decryptOrNull(raw) ?: raw
             val parsed = gson.fromJson(json, PersistedLanState::class.java)
                 ?: return Triple(emptyList(), emptyList(), emptyList())
-            val pending = (parsed.pendingEnvs + parsed.pendingFiles).take(MAX_PENDING)
+            val orderedPending: List<LanPendingItem> = if (parsed.pendingItems.isNotEmpty()) {
+                parsed.pendingItems.mapNotNull { it.envPayload ?: it.filePayload }
+            } else {
+                (parsed.pendingEnvs + parsed.pendingFiles).sortedByDescending { it.timestampMs }
+            }
+            val pending = orderedPending.take(MAX_PENDING).map { item ->
+                when (item) {
+                    is LanPendingItem.EnvBatch -> item.copy(timeText = formatLanTime(item.timestampMs, item.timeText))
+                    is LanPendingItem.FileBatch -> item.copy(timeText = formatLanTime(item.timestampMs, item.timeText))
+                }
+            }
             val records = parsed.records.take(MAX_RECORDS).map { r ->
                 LanReceiveRecord(
-                    timeText = r.timeText,
+                    timeText = formatLanTime(r.timestampMs, r.timeText),
                     senderIp = r.senderIp,
                     kind = r.kind,
                     names = r.names,
@@ -473,49 +518,83 @@ object LanEnvReceiverServer {
                     imported = r.imported,
                     updated = r.updated,
                     targetLabel = r.targetLabel,
-                    payload = r.envPayload ?: r.filePayload
+                    payload = r.envPayload ?: r.filePayload,
+                    timestampMs = r.timestampMs
                 )
             }
-            val logs = parsed.accessLogs.take(MAX_ACCESS_LOGS)
+            val logs = parsed.accessLogs.take(MAX_ACCESS_LOGS).map { l ->
+                l.copy(timeText = formatLanTime(l.timestampMs, l.timeText))
+            }
             Triple(pending, records, logs)
+        }.onFailure { e ->
+            Log.w(TAG, "加载局域网历史记录失败: ${e.message}")
         }.getOrDefault(Triple(emptyList(), emptyList(), emptyList()))
     }
 
     private fun schedulePersist() {
-        val snapshot = _state.value
-        persistPool.execute {
-            runCatching {
-                val file = historyFile() ?: return@execute
-                val persisted = PersistedLanState(
-                    version = 1,
-                    pendingEnvs = snapshot.pendingItems.filterIsInstance<LanPendingItem.EnvBatch>(),
-                    pendingFiles = snapshot.pendingItems.filterIsInstance<LanPendingItem.FileBatch>(),
-                    records = snapshot.recentRecords.map { r ->
-                        PersistedLanRecord(
-                            timeText = r.timeText,
-                            senderIp = r.senderIp,
-                            kind = r.kind,
-                            names = r.names,
-                            mode = r.mode,
-                            imported = r.imported,
-                            updated = r.updated,
-                            targetLabel = r.targetLabel,
-                            envPayload = r.payload as? LanPendingItem.EnvBatch,
-                            filePayload = r.payload as? LanPendingItem.FileBatch
-                        )
-                    },
-                    accessLogs = snapshot.accessLogs
-                )
-                val json = gson.toJson(persisted)
-                // 优先使用 Android KeyStore AES-GCM 加密落盘，避免敏感变量/脚本明文停留磁盘
-                val stored = CredentialCipher.encrypt(json)
-                if (stored == null) return@execute
-                val tmp = File(file.parentFile, "${file.name}.tmp")
-                tmp.writeText(stored, Charsets.UTF_8)
-                if (!tmp.renameTo(file)) {
-                    file.writeText(stored, Charsets.UTF_8)
-                    tmp.delete()
+        synchronized(persistLock) {
+            pendingPersistTask?.cancel(false)
+            pendingPersistTask = persistPool.schedule({
+                persistSnapshotNow()
+            }, PERSIST_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun persistSnapshotNow() {
+        val snapshot = synchronized(importLock) { _state.value }
+        runCatching {
+            val file = historyFile() ?: return
+            val persisted = PersistedLanState(
+                version = 2,
+                pendingItems = snapshot.pendingItems.map { item ->
+                    PersistedLanPending(
+                        envPayload = item as? LanPendingItem.EnvBatch,
+                        filePayload = item as? LanPendingItem.FileBatch
+                    )
+                },
+                records = snapshot.recentRecords.map { r ->
+                    PersistedLanRecord(
+                        timeText = r.timeText,
+                        senderIp = r.senderIp,
+                        kind = r.kind,
+                        names = r.names,
+                        mode = r.mode,
+                        imported = r.imported,
+                        updated = r.updated,
+                        targetLabel = r.targetLabel,
+                        envPayload = r.payload as? LanPendingItem.EnvBatch,
+                        filePayload = r.payload as? LanPendingItem.FileBatch,
+                        timestampMs = r.timestampMs
+                    )
+                },
+                accessLogs = snapshot.accessLogs
+            )
+            val json = gson.toJson(persisted)
+            // 优先使用 Android KeyStore AES-GCM 加密落盘，避免敏感变量/脚本明文停留磁盘
+            val stored = CredentialCipher.encrypt(json)
+            if (stored == null) {
+                Log.w(TAG, "局域网历史记录加密失败，已跳过写入")
+                synchronized(importLock) {
+                    _state.value = _state.value.copy(lastError = "历史记录加密保存失败，请检查系统密钥库状态")
                 }
+                return
+            }
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(stored, Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(stored, Charsets.UTF_8)
+                tmp.delete()
+            }
+            synchronized(importLock) {
+                val err = _state.value.lastError
+                if (err != null && err.startsWith("历史记录")) {
+                    _state.value = _state.value.copy(lastError = null)
+                }
+            }
+        }.onFailure { e ->
+            Log.w(TAG, "局域网历史记录保存失败: ${e.message}")
+            synchronized(importLock) {
+                _state.value = _state.value.copy(lastError = "历史记录保存失败: ${e.message ?: "IO 错误"}")
             }
         }
     }
@@ -569,13 +648,15 @@ object LanEnvReceiverServer {
     }
 
     private fun recordAccess(clientIp: String, action: String, statusCode: Int, detail: String = "") {
-        val timeText = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        val nowMs = System.currentTimeMillis()
+        val timeText = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(nowMs))
         val entry = LanAccessLog(
             timeText = timeText,
             clientIp = clientIp,
             action = action,
             statusCode = statusCode,
-            detail = detail
+            detail = detail,
+            timestampMs = nowMs
         )
         synchronized(importLock) {
             _state.value = _state.value.copy(
@@ -657,7 +738,8 @@ object LanEnvReceiverServer {
                 imported = imported,
                 updated = updated,
                 targetLabel = targetLabel,
-                payload = savedPayload ?: item
+                payload = savedPayload ?: item,
+                timestampMs = item.timestampMs
             )
             _state.value = _state.value.copy(
                 pendingItems = _state.value.pendingItems.filterNot { it.id == id },
@@ -671,10 +753,11 @@ object LanEnvReceiverServer {
     fun requeueFromHistory(record: LanReceiveRecord): Boolean {
         val original = record.payload ?: return false
         val newId = UUID.randomUUID().toString()
-        val nowText = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        val nowMs = System.currentTimeMillis()
+        val nowText = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(nowMs))
         val cloned = when (original) {
-            is LanPendingItem.EnvBatch -> original.copy(id = newId, timeText = nowText)
-            is LanPendingItem.FileBatch -> original.copy(id = newId, timeText = nowText)
+            is LanPendingItem.EnvBatch -> original.copy(id = newId, timeText = nowText, timestampMs = nowMs)
+            is LanPendingItem.FileBatch -> original.copy(id = newId, timeText = nowText, timestampMs = nowMs)
         }
         enqueuePending(cloned)
         return true
@@ -702,7 +785,8 @@ object LanEnvReceiverServer {
                 imported = imported,
                 updated = updated,
                 targetLabel = "本地模式",
-                payload = item.copy(mode = effectiveMode, envs = targetEnvs)
+                payload = item.copy(mode = effectiveMode, envs = targetEnvs),
+                timestampMs = item.timestampMs
             )
             _state.value = _state.value.copy(
                 pendingItems = _state.value.pendingItems.filterNot { it.id == id },
@@ -743,7 +827,8 @@ object LanEnvReceiverServer {
                 imported = savedPaths.size,
                 updated = 0,
                 targetLabel = "本地模式",
-                payload = item.copy(files = sanitizedFiles)
+                payload = item.copy(files = sanitizedFiles),
+                timestampMs = item.timestampMs
             )
             _state.value = _state.value.copy(
                 pendingItems = _state.value.pendingItems.filterNot { it.id == id },
@@ -911,7 +996,8 @@ object LanEnvReceiverServer {
                                 timeText = timeText,
                                 senderIp = senderIp,
                                 mode = if (req?.mode == "overwrite") "overwrite" else "merge",
-                                envs = trimmed
+                                envs = trimmed,
+                                timestampMs = System.currentTimeMillis()
                             )
                         )
                         recordAccess(
@@ -961,7 +1047,8 @@ object LanEnvReceiverServer {
                                 id = UUID.randomUUID().toString(),
                                 timeText = timeText,
                                 senderIp = senderIp,
-                                files = sanitized
+                                files = sanitized,
+                                timestampMs = System.currentTimeMillis()
                             )
                         )
                         recordAccess(

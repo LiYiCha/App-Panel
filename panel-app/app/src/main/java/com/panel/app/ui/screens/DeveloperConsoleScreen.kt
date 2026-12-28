@@ -376,12 +376,14 @@ fun DeveloperConsoleScreen(
                     )
                 }
             } else {
-                Box(modifier = Modifier.fillMaxSize()) {
+                Row(modifier = Modifier.fillMaxSize()) {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
-                        contentPadding = PaddingValues(end = 8.dp, bottom = 16.dp)
+                        contentPadding = PaddingValues(end = 4.dp, bottom = 16.dp)
                     ) {
                         if (viewMode == DebugSettings.VIEW_TIMELINE) {
                             items(timelineEvents, key = { it.id }) { event ->
@@ -422,7 +424,6 @@ fun DeveloperConsoleScreen(
                     VerticalScrollbar(
                         state = listState,
                         modifier = Modifier
-                            .align(Alignment.CenterEnd)
                             .fillMaxHeight()
                             .padding(vertical = 4.dp)
                     )

@@ -152,5 +152,6 @@
 -keep class com.panel.app.data.local.LanAccessLog { *; }
 -keep class com.panel.app.data.local.LanPendingItem$EnvBatch { *; }
 -keep class com.panel.app.data.local.LanPendingItem$FileBatch { *; }
+-keep class com.panel.app.data.local.LanEnvReceiverServer$PersistedLanPending { *; }
 -keep class com.panel.app.data.local.LanEnvReceiverServer$PersistedLanRecord { *; }
 -keep class com.panel.app.data.local.LanEnvReceiverServer$PersistedLanState { *; }
