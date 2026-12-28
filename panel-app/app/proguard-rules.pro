@@ -144,8 +144,13 @@
 -keep class com.panel.corescript.engine.PauseFlag { *; }
 -keep class com.panel.corescript.engine.python.PythonEngine$StopFlag { *; }
 
-# 局域网接收服务 Gson DTO（避免 release 混淆导致导入变量/文件字段失配）
+# 局域网接收服务 Gson DTO（避免 release 混淆导致导入变量/文件与持久化记录字段失配）
 -keep class com.panel.app.data.local.LanEnvPayload { *; }
 -keep class com.panel.app.data.local.LanImportRequest { *; }
 -keep class com.panel.app.data.local.LanFilePayload { *; }
 -keep class com.panel.app.data.local.LanFileImportRequest { *; }
+-keep class com.panel.app.data.local.LanAccessLog { *; }
+-keep class com.panel.app.data.local.LanPendingItem$EnvBatch { *; }
+-keep class com.panel.app.data.local.LanPendingItem$FileBatch { *; }
+-keep class com.panel.app.data.local.LanEnvReceiverServer$PersistedLanRecord { *; }
+-keep class com.panel.app.data.local.LanEnvReceiverServer$PersistedLanState { *; }

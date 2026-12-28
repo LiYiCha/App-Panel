@@ -2,11 +2,14 @@ package com.panel.app.data.local
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.annotation.Keep
 import com.google.gson.Gson
+import com.panel.app.data.security.CredentialCipher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -359,6 +362,7 @@ object LanEnvReceiverServer {
     private const val KEY_PORT = "lan_port"
     private const val KEY_CUSTOM_HOST = "lan_custom_host"
     private const val KEY_TOKEN = "lan_pair_token"
+    private const val HISTORY_FILE_NAME = "lan_receiver_history.json"
     private const val MAX_BODY_BYTES = 2 * 1024 * 1024
     private const val MAX_ENVS_PER_BATCH = 100
     private const val MAX_FILES_PER_BATCH = 20
@@ -372,8 +376,34 @@ object LanEnvReceiverServer {
     private val workerPool = Executors.newCachedThreadPool { r ->
         Thread(r, "LanEnvWorker").apply { isDaemon = true }
     }
+    private val persistPool = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "LanEnvPersist").apply { isDaemon = true }
+    }
     private val acceptLock = Any()
     private val importLock = Any()
+
+    @Keep
+    private data class PersistedLanRecord(
+        val timeText: String = "",
+        val senderIp: String = "",
+        val kind: String = "env",
+        val names: List<String> = emptyList(),
+        val mode: String = "merge",
+        val imported: Int = 0,
+        val updated: Int = 0,
+        val targetLabel: String = "本地模式",
+        val envPayload: LanPendingItem.EnvBatch? = null,
+        val filePayload: LanPendingItem.FileBatch? = null
+    )
+
+    @Keep
+    private data class PersistedLanState(
+        val version: Int = 1,
+        val pendingEnvs: List<LanPendingItem.EnvBatch> = emptyList(),
+        val pendingFiles: List<LanPendingItem.FileBatch> = emptyList(),
+        val records: List<PersistedLanRecord> = emptyList(),
+        val accessLogs: List<LanAccessLog> = emptyList()
+    )
 
     private data class AuthFailureTracker(var failCount: Int = 0, var lockedUntilMs: Long = 0L)
     private val authFailures = ConcurrentHashMap<String, AuthFailureTracker>()
@@ -407,15 +437,87 @@ object LanEnvReceiverServer {
             customHost = detected.first()
             sp.edit().putString(KEY_CUSTOM_HOST, customHost).apply()
         }
+        val persisted = loadPersistedState()
         _state.value = LanReceiverState(
             enabled = enabled,
             running = false,
             port = port,
             customHost = customHost,
             pairToken = token,
-            lanAddresses = detected
+            lanAddresses = detected,
+            pendingItems = persisted.first,
+            recentRecords = persisted.second,
+            accessLogs = persisted.third
         )
         if (enabled) startLocked()
+    }
+
+    private fun historyFile(): File? = appContext?.let { File(it.filesDir, HISTORY_FILE_NAME) }
+
+    private fun loadPersistedState(): Triple<List<LanPendingItem>, List<LanReceiveRecord>, List<LanAccessLog>> {
+        val file = historyFile() ?: return Triple(emptyList(), emptyList(), emptyList())
+        if (!file.isFile) return Triple(emptyList(), emptyList(), emptyList())
+        return runCatching {
+            val raw = file.readText(Charsets.UTF_8)
+            val json = CredentialCipher.decryptOrNull(raw) ?: raw
+            val parsed = gson.fromJson(json, PersistedLanState::class.java)
+                ?: return Triple(emptyList(), emptyList(), emptyList())
+            val pending = (parsed.pendingEnvs + parsed.pendingFiles).take(MAX_PENDING)
+            val records = parsed.records.take(MAX_RECORDS).map { r ->
+                LanReceiveRecord(
+                    timeText = r.timeText,
+                    senderIp = r.senderIp,
+                    kind = r.kind,
+                    names = r.names,
+                    mode = r.mode,
+                    imported = r.imported,
+                    updated = r.updated,
+                    targetLabel = r.targetLabel,
+                    payload = r.envPayload ?: r.filePayload
+                )
+            }
+            val logs = parsed.accessLogs.take(MAX_ACCESS_LOGS)
+            Triple(pending, records, logs)
+        }.getOrDefault(Triple(emptyList(), emptyList(), emptyList()))
+    }
+
+    private fun schedulePersist() {
+        val snapshot = _state.value
+        persistPool.execute {
+            runCatching {
+                val file = historyFile() ?: return@execute
+                val persisted = PersistedLanState(
+                    version = 1,
+                    pendingEnvs = snapshot.pendingItems.filterIsInstance<LanPendingItem.EnvBatch>(),
+                    pendingFiles = snapshot.pendingItems.filterIsInstance<LanPendingItem.FileBatch>(),
+                    records = snapshot.recentRecords.map { r ->
+                        PersistedLanRecord(
+                            timeText = r.timeText,
+                            senderIp = r.senderIp,
+                            kind = r.kind,
+                            names = r.names,
+                            mode = r.mode,
+                            imported = r.imported,
+                            updated = r.updated,
+                            targetLabel = r.targetLabel,
+                            envPayload = r.payload as? LanPendingItem.EnvBatch,
+                            filePayload = r.payload as? LanPendingItem.FileBatch
+                        )
+                    },
+                    accessLogs = snapshot.accessLogs
+                )
+                val json = gson.toJson(persisted)
+                // 优先使用 Android KeyStore AES-GCM 加密落盘，避免敏感变量/脚本明文停留磁盘
+                val stored = CredentialCipher.encrypt(json)
+                if (stored == null) return@execute
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(stored, Charsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(stored, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        }
     }
 
     fun refreshAddresses() {
@@ -463,6 +565,7 @@ object LanEnvReceiverServer {
         synchronized(importLock) {
             _state.value = _state.value.copy(accessLogs = emptyList())
         }
+        schedulePersist()
     }
 
     private fun recordAccess(clientIp: String, action: String, statusCode: Int, detail: String = "") {
@@ -479,6 +582,7 @@ object LanEnvReceiverServer {
                 accessLogs = (listOf(entry) + _state.value.accessLogs).take(MAX_ACCESS_LOGS)
             )
         }
+        schedulePersist()
     }
 
     fun setEnabled(enable: Boolean) {
@@ -512,6 +616,7 @@ object LanEnvReceiverServer {
         synchronized(importLock) {
             _state.value = _state.value.copy(recentRecords = emptyList())
         }
+        schedulePersist()
     }
 
     fun dismissPending(id: String) {
@@ -520,12 +625,14 @@ object LanEnvReceiverServer {
                 pendingItems = _state.value.pendingItems.filterNot { it.id == id }
             )
         }
+        schedulePersist()
     }
 
     fun clearPending() {
         synchronized(importLock) {
             _state.value = _state.value.copy(pendingItems = emptyList())
         }
+        schedulePersist()
     }
 
     /** 将待处理条目标记为已手动写入（用于远程面板导入成功后归档记录，并保留载荷以便再次导入到其他目标） */
@@ -557,6 +664,7 @@ object LanEnvReceiverServer {
                 recentRecords = (listOf(record) + _state.value.recentRecords).take(MAX_RECORDS)
             )
         }
+        schedulePersist()
     }
 
     /** 将历史记录重新加入待确认队列，方便导入到其他面板或本地模式 */
@@ -600,6 +708,7 @@ object LanEnvReceiverServer {
                 pendingItems = _state.value.pendingItems.filterNot { it.id == id },
                 recentRecords = (listOf(record) + _state.value.recentRecords).take(MAX_RECORDS)
             )
+            schedulePersist()
             imported to updated
         }
     }
@@ -640,6 +749,7 @@ object LanEnvReceiverServer {
                 pendingItems = _state.value.pendingItems.filterNot { it.id == id },
                 recentRecords = (listOf(record) + _state.value.recentRecords).take(MAX_RECORDS)
             )
+            schedulePersist()
             savedPaths
         }
     }
@@ -901,6 +1011,7 @@ object LanEnvReceiverServer {
                 pendingItems = (listOf(item) + _state.value.pendingItems).take(MAX_PENDING)
             )
         }
+        schedulePersist()
     }
 
     private fun applyEnvImportLocked(req: LanImportRequest): Triple<Int, Int, List<String>> {
