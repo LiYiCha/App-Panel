@@ -800,21 +800,46 @@ private fun WorkspaceRow(
                     else MaterialTheme.colorScheme.primary
                 )
                 Spacer(Modifier.width(6.dp))
-                Text(
-                    text = node.name,
-                    fontSize = 12.sp,
-                    fontWeight = if (node.isDirectory) FontWeight.SemiBold else null,
-                    fontFamily = if (node.isDirectory) FontFamily.Default else FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (!node.isDirectory) {
-                    Spacer(Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = formatWorkspaceSize(node.file?.sizeBytes ?: 0L),
-                        fontSize = 9.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = node.name,
+                        fontSize = 12.sp,
+                        fontWeight = if (node.isDirectory) FontWeight.SemiBold else null,
+                        fontFamily = if (node.isDirectory) FontFamily.Default else FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                    if (!node.isDirectory) {
+                        val sizeText = formatWorkspaceSize(node.file?.sizeBytes ?: 0L)
+                        val mtimeText = com.panel.app.util.TimeFormat.short(node.file?.lastModified).takeIf { it != "-" }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = sizeText,
+                                fontSize = 9.sp,
+                                lineHeight = 11.sp,
+                                style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (mtimeText != null) {
+                                Text(
+                                    text = mtimeText,
+                                    fontSize = 9.sp,
+                                    lineHeight = 11.sp,
+                                    style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
                 }
             }
             if (isScript) {

@@ -377,7 +377,7 @@ fun SettingsScreen(
             ModernNavTile(
                 icon = Icons.Default.WifiTethering,
                 title = "局域网接收",
-                desc = "接收环境变量推送",
+                desc = "接收文件与变量推送",
                 badge = null,
                 badgeColor = null,
                 modifier = Modifier.weight(1f),

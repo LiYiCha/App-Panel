@@ -111,6 +111,7 @@ fun ScriptsScreen(
     var taskAddingName by remember { mutableStateOf("") }
     var taskAddingCommand by remember { mutableStateOf("") }
     var taskAddingSchedule by remember { mutableStateOf("0 8 * * *") }
+    var detailNode by remember { mutableStateOf<ScriptNode?>(null) }
 
     // 搜索过滤与规范排序后的脚本树 (文件夹在上方，最新修改在最前)
     val filteredTree = remember(uiState.scriptTree, searchQuery) {
@@ -192,6 +193,7 @@ fun ScriptsScreen(
                             onOpenEditor = onOpenScriptEditor,
                             onDelete = { deletingNode = it },
                             onRename = { renamingNode = it },
+                            onShowDetail = { detailNode = it },
                             onAddToTask = { node ->
                                 viewModel.readScript(node.path) { content ->
                                     // parseScriptComment 返回 Pair(名字, cron)，勿反解构
@@ -607,6 +609,71 @@ fun ScriptsScreen(
             }
         )
     }
+
+    // 远程文件详情弹窗（文件名 / 路径 / 类型 / 大小 / 完整修改时间 / 快捷操作）
+    detailNode?.let { node ->
+        val fullTime = remember(node.mtime) {
+            val t = node.mtime
+            if (t == null || t <= 0L) "面板未返回"
+            else {
+                val millis = if (t < 10_000_000_000L) t * 1000L else t
+                java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
+                    .format(java.util.Date(millis))
+            }
+        }
+        val fileType = remember(node.name) {
+            when {
+                node.name.endsWith(".py", true) -> "Python 脚本"
+                node.name.endsWith(".js", true) -> "JavaScript 脚本"
+                node.name.endsWith(".sh", true) -> "Shell 脚本"
+                node.name.endsWith(".json", true) -> "JSON 数据"
+                node.name.endsWith(".ts", true) -> "TypeScript 脚本"
+                else -> "文本文件"
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { detailNode = null },
+            title = { Text("文件详情", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    @Composable
+                    fun InfoLine(label: String, value: String, mono: Boolean = false) {
+                        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(label, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                value,
+                                fontSize = 12.sp,
+                                fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                    InfoLine("文件名", node.name, mono = true)
+                    InfoLine("完整路径", node.path, mono = true)
+                    InfoLine("文件类型", fileType)
+                    InfoLine("文件大小", node.size ?: "-")
+                    InfoLine("修改时间", fullTime, mono = true)
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val target = node.path
+                    detailNode = null
+                    onOpenScriptEditor(target)
+                }) { Text("打开编辑", fontSize = 12.sp) }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("路径", node.path))
+                        Toast.makeText(context, "已复制路径", Toast.LENGTH_SHORT).show()
+                    }) { Text("复制路径", fontSize = 12.sp) }
+                    TextButton(onClick = { detailNode = null }) { Text("关闭", fontSize = 12.sp) }
+                }
+            }
+        )
+    }
 }
 
 data class FlatScriptNode(
@@ -640,7 +707,8 @@ fun FlatScriptRowItem(
     onOpenEditor: (String) -> Unit,
     onDelete: (ScriptNode) -> Unit,
     onRename: (ScriptNode) -> Unit = {},
-    onAddToTask: (ScriptNode) -> Unit = {}
+    onAddToTask: (ScriptNode) -> Unit = {},
+    onShowDetail: (ScriptNode) -> Unit = {}
 ) {
     val node = flatNode.node
     val level = flatNode.depth
@@ -701,27 +769,61 @@ fun FlatScriptRowItem(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = node.name,
-                        fontSize = 12.sp,
-                        fontWeight = if (node.isDir) FontWeight.SemiBold else null,
-                        fontFamily = if (node.isDir) FontFamily.Default else FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (node.size != null && !node.isDir) {
-                        Spacer(Modifier.width(6.dp))
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = node.size,
-                            fontSize = 9.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = node.name,
+                            fontSize = 12.sp,
+                            fontWeight = if (node.isDir) FontWeight.SemiBold else null,
+                            fontFamily = if (node.isDir) FontFamily.Default else FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        if (!node.isDir) {
+                            val mtimeText = com.panel.app.util.TimeFormat.short(node.mtime).takeIf { it != "-" }
+                            if (node.size != null || mtimeText != null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    if (node.size != null) {
+                                        Text(
+                                            text = node.size,
+                                            fontSize = 9.sp,
+                                            lineHeight = 11.sp,
+                                            style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                    }
+                                    if (mtimeText != null) {
+                                        Text(
+                                            text = mtimeText,
+                                            fontSize = 9.sp,
+                                            lineHeight = 11.sp,
+                                            style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(0.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (!node.isDir) {
+                        RowActionButton(
+                            icon = Icons.Default.Info,
+                            label = "详情",
+                            tint = MaterialTheme.colorScheme.primary,
+                            onClick = { onShowDetail(node) }
+                        )
                         RowActionButton(
                             icon = Icons.Default.AddAlarm,
                             label = "定时",
@@ -805,7 +907,7 @@ private fun RowActionButton(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .clickable(onClick = onClick)
-            .padding(horizontal = 7.dp, vertical = 2.dp)
+            .padding(horizontal = 5.dp, vertical = 2.dp)
     ) {
         Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(14.dp))
         Text(label, fontSize = 8.sp, color = tint)

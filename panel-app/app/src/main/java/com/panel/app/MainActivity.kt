@@ -598,6 +598,7 @@ private fun AppNavHost(
 
         composable("lan_receiver") {
             LanReceiverScreen(
+                viewModel = viewModel,
                 localScriptFeature = localScriptFeature,
                 onBack = { safePopBack() }
             )

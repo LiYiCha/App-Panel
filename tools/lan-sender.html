@@ -1,0 +1,770 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>烛龙 App · 局域网传输工具</title>
+  <style>
+    :root {
+      --bg: #0f1311;
+      --surface: #161b19;
+      --surface-2: #1e2522;
+      --border: #2f3a35;
+      --text: #e8ebe8;
+      --muted: #9aa7a0;
+      --primary: #7db8b0;
+      --primary-dark: #5b8c85;
+      --danger: #f87171;
+      --warn: #fbbf24;
+      --ok: #6bae7e;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 20px;
+    }
+    .container {
+      max-width: 860px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 600;
+    }
+    header .sub {
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .status-pill.ok { color: var(--ok); border-color: rgba(107, 174, 126, 0.45); }
+    .status-pill.err { color: var(--danger); border-color: rgba(248, 113, 113, 0.45); }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .grid-conn {
+      display: grid;
+      grid-template-columns: 1fr 180px auto;
+      gap: 10px;
+      align-items: end;
+    }
+    @media (max-width: 640px) {
+      .grid-conn { grid-template-columns: 1fr; }
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    input[type="text"], input[type="password"], textarea, select {
+      width: 100%;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      outline: none;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    input:focus, textarea:focus, select:focus {
+      border-color: var(--primary);
+    }
+    button {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: opacity .15s, border-color .15s;
+    }
+    button:hover { border-color: var(--primary); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary {
+      background: var(--primary);
+      color: #0e2420;
+      border-color: var(--primary);
+      font-weight: 600;
+    }
+    button.danger {
+      color: var(--danger);
+      border-color: rgba(248, 113, 113, 0.35);
+    }
+    .tabs {
+      display: flex;
+      gap: 8px;
+    }
+    .tab {
+      padding: 7px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .tab.active {
+      background: rgba(125, 184, 176, 0.16);
+      border-color: var(--primary);
+      color: var(--primary);
+      font-weight: 600;
+    }
+    .dropzone {
+      border: 2px dashed var(--border);
+      border-radius: 10px;
+      padding: 24px 16px;
+      text-align: center;
+      color: var(--muted);
+      background: rgba(30, 37, 34, 0.5);
+      transition: border-color .15s, background .15s;
+      cursor: pointer;
+    }
+    .dropzone.dragover {
+      border-color: var(--primary);
+      background: rgba(125, 184, 176, 0.1);
+      color: var(--text);
+    }
+    .dropzone .actions {
+      margin-top: 10px;
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .file-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 360px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+    .file-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .file-item-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .file-item-head input { flex: 1; padding: 6px 8px; font-size: 12px; }
+    .meta {
+      font-size: 11px;
+      color: var(--muted);
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .meta .warn { color: var(--warn); }
+    .meta .danger { color: var(--danger); }
+    .preview-box {
+      width: 100%;
+      min-height: 90px;
+      max-height: 180px;
+      resize: vertical;
+      font-size: 12px;
+      background: #101513;
+    }
+    .env-row {
+      display: grid;
+      grid-template-columns: 1fr 1.5fr 1fr auto;
+      gap: 8px;
+      align-items: center;
+    }
+    @media (max-width: 640px) {
+      .env-row { grid-template-columns: 1fr; }
+    }
+    .log-box {
+      background: #101513;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      max-height: 160px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      color: var(--muted);
+    }
+    .log-box .ok { color: var(--ok); }
+    .log-box .err { color: var(--danger); }
+    .log-box .warn { color: var(--warn); }
+    .hint {
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .hidden { display: none !important; }
+    .footer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>烛龙 App · 局域网传输工具</h1>
+        <div class="sub">电脑与手机需在同一 Wi-Fi / 热点下 · 所有推送仅进入手机端「待确认队列」，需手动确认写入</div>
+      </div>
+      <div id="statusPill" class="status-pill">
+        <span class="dot"></span>
+        <span id="statusText">未连接检测</span>
+      </div>
+    </header>
+
+    <!-- 连接配置 -->
+    <section class="card">
+      <div class="card-title">
+        <span>1. 连接设置</span>
+        <span class="hint">在烛龙 App「设置 → 局域网接收」中开启服务并查看地址与配对码</span>
+      </div>
+      <div class="grid-conn">
+        <div>
+          <label for="serverUrl">手机接收地址</label>
+          <input id="serverUrl" type="text" placeholder="http://192.168.1.100:9527" />
+        </div>
+        <div>
+          <label for="pairToken">配对码（6位数字）</label>
+          <input id="pairToken" type="text" placeholder="例如 123456" maxlength="16" />
+        </div>
+        <button id="pingBtn" class="primary">测试连接</button>
+      </div>
+      <div class="hint">
+        安全提示：若浏览器首次弹窗提示「允许访问本地网络设备」，请点击允许；旧版 APK 如未包含 CORS 支持，请先更新到最新版本。
+      </div>
+    </section>
+
+    <!-- 功能切换 -->
+    <div class="tabs">
+      <button id="tabFiles" class="tab active" type="button">文件传输 (/api/files/import)</button>
+      <button id="tabEnvs" class="tab" type="button">环境变量 (/api/envs/import)</button>
+    </div>
+
+    <!-- 文件传输面板 -->
+    <section id="panelFiles" class="card">
+      <div class="card-title">
+        <span>2. 选择或拖拽文本/脚本文件</span>
+        <span id="fileSummary" class="hint">0 个文件 · 0 B / 上限 2 MB</span>
+      </div>
+
+      <div id="dropzone" class="dropzone">
+        <div>将文件或文件夹拖拽到这里</div>
+        <div class="hint">单次最多 20 个文件，请求体上限 2 MB；可发送前编辑相对路径与内容</div>
+        <div class="actions">
+          <button id="pickFilesBtn" type="button">选择文件</button>
+          <button id="pickFolderBtn" type="button">选择文件夹</button>
+          <button id="addBlankFileBtn" type="button">新建空白文件</button>
+        </div>
+        <input id="fileInput" type="file" multiple class="hidden" />
+        <input id="folderInput" type="file" webkitdirectory multiple class="hidden" />
+      </div>
+
+      <div id="fileList" class="file-list"></div>
+
+      <div class="footer-bar">
+        <button id="clearFilesBtn" type="button" class="danger">清空列表</button>
+        <button id="sendFilesBtn" type="button" class="primary" disabled>发送到烛龙待确认队列</button>
+      </div>
+    </section>
+
+    <!-- 环境变量面板 -->
+    <section id="panelEnvs" class="card hidden">
+      <div class="card-title">
+        <span>2. 推送环境变量</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <label for="envMode" style="margin:0;">建议模式：</label>
+          <select id="envMode" style="width:auto;padding:4px 8px;font-size:12px;">
+            <option value="merge">@ 合并</option>
+            <option value="overwrite">覆盖</option>
+          </select>
+        </div>
+      </div>
+
+      <div>
+        <label for="quickEnvPaste">快速粘贴（每行 KEY=VALUE，点击「解析添加」）</label>
+        <div style="display:flex;gap:8px;align-items:stretch;">
+          <textarea id="quickEnvPaste" rows="2" placeholder="JD_COOKIE=pt_key=xxx;pt_pin=yyy&#10;MY_TOKEN=abc123"></textarea>
+          <button id="parseEnvBtn" type="button" style="white-space:nowrap;">解析添加</button>
+        </div>
+      </div>
+
+      <div id="envList" class="file-list"></div>
+
+      <div class="footer-bar">
+        <div style="display:flex;gap:8px;">
+          <button id="addEnvBtn" type="button">新增一行</button>
+          <button id="clearEnvsBtn" type="button" class="danger">清空列表</button>
+        </div>
+        <button id="sendEnvsBtn" type="button" class="primary">发送到烛龙待确认队列</button>
+      </div>
+    </section>
+
+    <!-- 操作日志 -->
+    <section class="card">
+      <div class="card-title">
+        <span>传输日志</span>
+        <button id="clearLogBtn" type="button" style="padding:3px 10px;font-size:11px;">清空</button>
+      </div>
+      <div id="logBox" class="log-box">准备就绪。请填入手机地址与配对码后点击「测试连接」。</div>
+    </section>
+  </div>
+
+  <script>
+    const MAX_BODY_BYTES = 2 * 1024 * 1024;
+    const MAX_FILES = 20;
+    const MAX_ENVS = 100;
+
+    const $ = (id) => document.getElementById(id);
+    const serverUrlInput = $('serverUrl');
+    const pairTokenInput = $('pairToken');
+    const statusPill = $('statusPill');
+    const statusText = $('statusText');
+    const logBox = $('logBox');
+
+    // 恢复上次连接配置
+    serverUrlInput.value = localStorage.getItem('zhulong_lan_url') || 'http://192.168.1.100:9527';
+    pairTokenInput.value = localStorage.getItem('zhulong_lan_token') || '';
+
+    function saveConn() {
+      localStorage.setItem('zhulong_lan_url', serverUrlInput.value.trim().replace(/\/+$/, ''));
+      localStorage.setItem('zhulong_lan_token', pairTokenInput.value.trim());
+    }
+
+    function addLog(msg, cls = '') {
+      const ts = new Date().toLocaleTimeString();
+      const line = document.createElement('div');
+      if (cls) line.className = cls;
+      line.textContent = `[${ts}] ${msg}`;
+      logBox.appendChild(line);
+      logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    function setStatus(text, type = '') {
+      statusText.textContent = text;
+      statusPill.className = 'status-pill' + (type ? ' ' + type : '');
+    }
+
+    function getBaseUrl() {
+      const raw = serverUrlInput.value.trim().replace(/\/+$/, '');
+      if (!raw) throw new Error('请填写手机接收地址');
+      if (!/^https?:\/\//i.test(raw)) return 'http://' + raw;
+      return raw;
+    }
+
+    function getToken() {
+      const t = pairTokenInput.value.trim();
+      if (!t) throw new Error('请填写 6 位配对码');
+      return t;
+    }
+
+    function formatBytes(n) {
+      if (n < 1024) return `${n} B`;
+      if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+      return `${(n / 1024 / 1024).toFixed(2)} MB`;
+    }
+
+    function sanitizePath(raw) {
+      return raw.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+/g, '/').trim();
+    }
+
+    // ── 连接测试 ─────────────────────────────────────────────
+    $('pingBtn').addEventListener('click', async () => {
+      try {
+        saveConn();
+        const url = getBaseUrl() + '/api/ping';
+        const token = getToken();
+        setStatus('检测中...');
+        const resp = await fetch(url, {
+          method: 'GET',
+          headers: { 'Authorization': 'Bearer ' + token }
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok) {
+          const caps = Array.isArray(data.capabilities) ? data.capabilities.join(', ') : 'envs';
+          setStatus(`在线 (${caps})`, 'ok');
+          addLog(`连接成功：${data.msg || '在线'}，支持能力：[${caps}]`, 'ok');
+        } else {
+          setStatus(`失败 (${resp.status})`, 'err');
+          addLog(`连接失败 HTTP ${resp.status}：${data.msg || '请检查配对码或权限'}`, 'err');
+        }
+      } catch (e) {
+        setStatus('无法连接', 'err');
+        addLog(`请求异常：${e.message}（请确认同一 Wi-Fi、手机已开启服务、且新版 APK 已允许 CORS）`, 'err');
+      }
+    });
+
+    // ── Tab 切换 ─────────────────────────────────────────────
+    $('tabFiles').addEventListener('click', () => {
+      $('tabFiles').classList.add('active');
+      $('tabEnvs').classList.remove('active');
+      $('panelFiles').classList.remove('hidden');
+      $('panelEnvs').classList.add('hidden');
+    });
+    $('tabEnvs').addEventListener('click', () => {
+      $('tabEnvs').classList.add('active');
+      $('tabFiles').classList.remove('active');
+      $('panelEnvs').classList.remove('hidden');
+      $('panelFiles').classList.add('hidden');
+    });
+
+    // ── 文件列表管理 ──────────────────────────────────────────
+    let files = []; // { path, content, expanded, isBinary }
+
+    function calcFilePayloadBytes() {
+      return new TextEncoder().encode(JSON.stringify({
+        files: files.map(f => ({ path: sanitizePath(f.path), content: f.content, overwrite: false }))
+      })).length;
+    }
+
+    function renderFiles() {
+      const listEl = $('fileList');
+      listEl.innerHTML = '';
+      const bytes = files.length ? calcFilePayloadBytes() : 0;
+      const summary = $('fileSummary');
+      summary.textContent = `${files.length} / ${MAX_FILES} 个文件 · ${formatBytes(bytes)} / 上限 2 MB`;
+      summary.style.color = (files.length > MAX_FILES || bytes > MAX_BODY_BYTES) ? 'var(--danger)' : '';
+      $('sendFilesBtn').disabled = files.length === 0 || files.length > MAX_FILES || bytes > MAX_BODY_BYTES;
+
+      files.forEach((f, idx) => {
+        const card = document.createElement('div');
+        card.className = 'file-item';
+
+        const head = document.createElement('div');
+        head.className = 'file-item-head';
+
+        const pathInput = document.createElement('input');
+        pathInput.type = 'text';
+        pathInput.value = f.path;
+        pathInput.placeholder = '相对路径，如 scripts/demo.js';
+        pathInput.addEventListener('input', () => {
+          f.path = pathInput.value;
+          const nextBytes = calcFilePayloadBytes();
+          $('fileSummary').textContent = `${files.length} / ${MAX_FILES} 个文件 · ${formatBytes(nextBytes)} / 上限 2 MB`;
+        });
+
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.textContent = f.expanded ? '收起' : '编辑';
+        toggleBtn.addEventListener('click', () => {
+          f.expanded = !f.expanded;
+          renderFiles();
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'danger';
+        delBtn.textContent = '移除';
+        delBtn.addEventListener('click', () => {
+          files.splice(idx, 1);
+          renderFiles();
+        });
+
+        head.append(pathInput, toggleBtn, delBtn);
+        card.appendChild(head);
+
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+        const sizeSpan = document.createElement('span');
+        sizeSpan.textContent = `内容约 ${formatBytes(new TextEncoder().encode(f.content).length)}`;
+        meta.appendChild(sizeSpan);
+
+        if (f.isBinary) {
+          const w = document.createElement('span');
+          w.className = 'danger';
+          w.textContent = '⚠ 疑似二进制/加密文件，可能触发手机端高危警告';
+          meta.appendChild(w);
+        }
+        if (f.path.includes('..') || f.path.startsWith('/')) {
+          const w = document.createElement('span');
+          w.className = 'danger';
+          w.textContent = '⚠ 非法路径（不能含 .. 或以 / 开头）';
+          meta.appendChild(w);
+        }
+        card.appendChild(meta);
+
+        if (f.expanded) {
+          const ta = document.createElement('textarea');
+          ta.className = 'preview-box';
+          ta.value = f.content;
+          ta.addEventListener('input', () => {
+            f.content = ta.value;
+            const nextBytes = calcFilePayloadBytes();
+            $('fileSummary').textContent = `${files.length} / ${MAX_FILES} 个文件 · ${formatBytes(nextBytes)} / 上限 2 MB`;
+          });
+          card.appendChild(ta);
+        }
+
+        listEl.appendChild(card);
+      });
+    }
+
+    async function ingestFileObjects(fileList) {
+      for (const file of fileList) {
+        if (files.length >= MAX_FILES) {
+          addLog(`已达到单次 ${MAX_FILES} 个文件上限，其余已跳过`, 'warn');
+          break;
+        }
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let isBinary = false;
+        const sampleLen = Math.min(bytes.length, 4096);
+        let bad = 0;
+        for (let i = 0; i < sampleLen; i++) {
+          const b = bytes[i];
+          if (b === 0) { isBinary = true; break; }
+          if (b < 32 && b !== 9 && b !== 10 && b !== 13) bad++;
+        }
+        if (!isBinary && sampleLen > 0 && bad / sampleLen > 0.03) isBinary = true;
+
+        let content = '';
+        try {
+          content = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        } catch {
+          content = '';
+          isBinary = true;
+        }
+        const relPath = sanitizePath(file.webkitRelativePath || file.name);
+        files.push({ path: relPath, content, expanded: false, isBinary });
+      }
+      renderFiles();
+    }
+
+    $('pickFilesBtn').addEventListener('click', () => $('fileInput').click());
+    $('pickFolderBtn').addEventListener('click', () => $('folderInput').click());
+    $('addBlankFileBtn').addEventListener('click', () => {
+      if (files.length >= MAX_FILES) return;
+      files.push({ path: `script_${files.length + 1}.js`, content: '// 在此输入脚本内容\n', expanded: true, isBinary: false });
+      renderFiles();
+    });
+    $('fileInput').addEventListener('change', async (e) => {
+      await ingestFileObjects(Array.from(e.target.files || []));
+      e.target.value = '';
+    });
+    $('folderInput').addEventListener('change', async (e) => {
+      await ingestFileObjects(Array.from(e.target.files || []));
+      e.target.value = '';
+    });
+    $('clearFilesBtn').addEventListener('click', () => { files = []; renderFiles(); });
+
+    const dropzone = $('dropzone');
+    ['dragenter', 'dragover'].forEach(ev => dropzone.addEventListener(ev, (e) => {
+      e.preventDefault();
+      dropzone.classList.add('dragover');
+    }));
+    ['dragleave', 'drop'].forEach(ev => dropzone.addEventListener(ev, (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+    }));
+    dropzone.addEventListener('drop', async (e) => {
+      const dropped = Array.from(e.dataTransfer?.files || []);
+      if (dropped.length) await ingestFileObjects(dropped);
+    });
+
+    $('sendFilesBtn').addEventListener('click', async () => {
+      try {
+        saveConn();
+        const url = getBaseUrl() + '/api/files/import';
+        const token = getToken();
+        const payload = {
+          files: files.map(f => ({ path: sanitizePath(f.path), content: f.content, overwrite: false }))
+        };
+        if (payload.files.some(f => !f.path || f.path.includes('..'))) {
+          throw new Error('存在空路径或包含 .. 的非法路径，请先修正');
+        }
+        const btn = $('sendFilesBtn');
+        btn.disabled = true;
+        btn.textContent = '发送中...';
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Authorization': 'Bearer ' + token,
+            'Content-Type': 'application/json; charset=utf-8'
+          },
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok) {
+          const warn = data.highRiskCount > 0 ? `（含 ${data.highRiskCount} 个高危/疑似加密文件，请在手机端仔细审查）` : '';
+          addLog(`文件推送成功：${data.msg || '已进入待确认队列'}，共 ${data.pendingCount ?? payload.files.length} 个${warn}`, data.highRiskCount > 0 ? 'warn' : 'ok');
+          setStatus('已发送文件', 'ok');
+        } else {
+          addLog(`文件推送失败 HTTP ${resp.status}：${data.msg || '未知错误'}`, 'err');
+        }
+      } catch (e) {
+        addLog(`发送文件异常：${e.message}`, 'err');
+      } finally {
+        $('sendFilesBtn').textContent = '发送到烛龙待确认队列';
+        renderFiles();
+      }
+    });
+
+    // ── 环境变量管理 ──────────────────────────────────────────
+    let envs = [{ name: '', value: '', remarks: '', enabled: true }];
+
+    function renderEnvs() {
+      const listEl = $('envList');
+      listEl.innerHTML = '';
+      envs.forEach((env, idx) => {
+        const row = document.createElement('div');
+        row.className = 'env-row';
+
+        const n = document.createElement('input');
+        n.type = 'text';
+        n.placeholder = '变量名';
+        n.value = env.name;
+        n.addEventListener('input', () => env.name = n.value);
+
+        const v = document.createElement('input');
+        v.type = 'text';
+        v.placeholder = '变量值';
+        v.value = env.value;
+        v.addEventListener('input', () => env.value = v.value);
+
+        const r = document.createElement('input');
+        r.type = 'text';
+        r.placeholder = '备注（可选）';
+        r.value = env.remarks;
+        r.addEventListener('input', () => env.remarks = r.value);
+
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'danger';
+        del.textContent = '删';
+        del.addEventListener('click', () => {
+          envs.splice(idx, 1);
+          renderEnvs();
+        });
+
+        row.append(n, v, r, del);
+        listEl.appendChild(row);
+      });
+    }
+
+    $('addEnvBtn').addEventListener('click', () => {
+      if (envs.length >= MAX_ENVS) return;
+      envs.push({ name: '', value: '', remarks: '', enabled: true });
+      renderEnvs();
+    });
+    $('clearEnvsBtn').addEventListener('click', () => { envs = []; renderEnvs(); });
+    $('parseEnvBtn').addEventListener('click', () => {
+      const lines = $('quickEnvPaste').value.split(/\r?\n/);
+      let added = 0;
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eq = trimmed.indexOf('=');
+        if (eq <= 0) continue;
+        const name = trimmed.slice(0, eq).trim();
+        const value = trimmed.slice(eq + 1).trim();
+        if (name && envs.length < MAX_ENVS) {
+          envs.push({ name, value, remarks: '', enabled: true });
+          added++;
+        }
+      }
+      if (added > 0) {
+        $('quickEnvPaste').value = '';
+        envs = envs.filter(e => e.name.trim() || e.value.trim());
+        renderEnvs();
+        addLog(`已解析添加 ${added} 条环境变量`);
+      }
+    });
+
+    $('sendEnvsBtn').addEventListener('click', async () => {
+      try {
+        saveConn();
+        const valid = envs.map(e => ({
+          name: e.name.trim(),
+          value: e.value,
+          remarks: e.remarks.trim(),
+          enabled: true
+        })).filter(e => e.name);
+        if (!valid.length) throw new Error('请至少填写一个有效变量名');
+        const url = getBaseUrl() + '/api/envs/import';
+        const token = getToken();
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Authorization': 'Bearer ' + token,
+            'Content-Type': 'application/json; charset=utf-8'
+          },
+          body: JSON.stringify({ mode: $('envMode').value, envs: valid })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok) {
+          const warn = data.highRiskCount > 0 ? `（含 ${data.highRiskCount} 条高危警告变量，请在手机端审查）` : '';
+          addLog(`变量推送成功：${data.msg || '已进入待确认队列'}，共 ${data.pendingCount ?? valid.length} 条${warn}`, data.highRiskCount > 0 ? 'warn' : 'ok');
+          setStatus('已发送变量', 'ok');
+        } else {
+          addLog(`变量推送失败 HTTP ${resp.status}：${data.msg || '未知错误'}`, 'err');
+        }
+      } catch (e) {
+        addLog(`发送变量异常：${e.message}`, 'err');
+      }
+    });
+
+    $('clearLogBtn').addEventListener('click', () => { logBox.innerHTML = ''; });
+
+    renderFiles();
+    renderEnvs();
+  </script>
+</body>
+</html>

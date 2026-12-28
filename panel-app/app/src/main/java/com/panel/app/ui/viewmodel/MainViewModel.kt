@@ -3250,4 +3250,123 @@ class MainViewModel @Inject constructor(
         val realId = matchedTask?.id ?: logId
         return repository.getAdapter(getActivePanel()).streamLog(realId)
     }
+
+    /** 将局域网接收的环境变量手动导入到指定远程面板（支持 @ 合并或覆盖） */
+    fun importLanEnvsToPanel(
+        panel: PanelInstance,
+        mode: String,
+        envs: List<com.panel.app.data.local.LanEnvPayload>,
+        onResult: (Result<Pair<Int, Int>>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = runCatching {
+                val adapter = repository.getAdapter(panel)
+                val existing = adapter.getEnvs().getOrDefault(emptyList()).toMutableList()
+                val isMerge = mode != "overwrite"
+                var imported = 0
+                var updated = 0
+                for (item in envs) {
+                    val cleanName = item.name.trim()
+                    if (cleanName.isBlank()) continue
+                    val matchIdx = existing.indexOfFirst { it.name == cleanName }
+                    if (matchIdx >= 0) {
+                        val match = existing[matchIdx]
+                        val mergedValue = if (isMerge) {
+                            if (item.value.isBlank()) {
+                                match.value
+                            } else {
+                                val parts = match.value.split("@").filter { it.isNotBlank() }
+                                if (parts.contains(item.value)) match.value
+                                else (parts + item.value).joinToString("@")
+                            }
+                        } else {
+                            item.value
+                        }
+                        val nextEnv = match.copy(
+                            value = mergedValue,
+                            remarks = item.remarks.ifBlank { match.remarks },
+                            enabled = item.enabled
+                        )
+                        adapter.saveEnv(nextEnv).getOrThrow()
+                        existing[matchIdx] = nextEnv
+                        updated++
+                    } else {
+                        val nextEnv = UnifiedEnv(
+                            id = "",
+                            name = cleanName,
+                            value = item.value,
+                            remarks = item.remarks,
+                            enabled = item.enabled
+                        )
+                        adapter.saveEnv(nextEnv).getOrThrow()
+                        existing.add(nextEnv)
+                        imported++
+                    }
+                }
+                if (panel.id == getActivePanel().id) {
+                    refreshPanelRemoteData(panel, scopes = setOf(RefreshScope.ENVS))
+                }
+                imported to updated
+            }
+            onResult(result)
+        }
+    }
+
+    /**
+     * 将局域网接收的脚本/文件手动保存到指定远程面板。
+     * @return Triple(新建数, 覆盖更新数, 跳过数)
+     */
+    fun importLanFilesToPanel(
+        panel: PanelInstance,
+        files: List<com.panel.app.data.local.LanFilePayload>,
+        overwrite: Boolean,
+        onResult: (Result<Triple<Int, Int, Int>>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = runCatching {
+                val adapter = repository.getAdapter(panel)
+                val existingPaths = adapter.getScriptTree().getOrNull()
+                    ?.extractScriptFiles()
+                    ?.map { it.trimStart('/') }
+                    ?.toSet()
+                    .orEmpty()
+                var created = 0
+                var updated = 0
+                var skipped = 0
+                for (file in files) {
+                    val normPath = file.path.trimStart('/')
+                    val exists = normPath in existingPaths
+                    if (exists) {
+                        if (overwrite) {
+                            adapter.saveScript(file.path, file.content).getOrThrow()
+                            updated++
+                        } else {
+                            skipped++
+                        }
+                    } else {
+                        val createRes = adapter.createScript(file.path, file.content)
+                        if (createRes.isSuccess) {
+                            created++
+                        } else if (overwrite) {
+                            adapter.saveScript(file.path, file.content).getOrThrow()
+                            updated++
+                        } else {
+                            val msg = createRes.exceptionOrNull()?.message.orEmpty()
+                            if (msg.contains("已存在") || msg.contains("exist", ignoreCase = true) || msg.contains("重复")) {
+                                skipped++
+                            } else {
+                                adapter.saveScript(file.path, file.content).getOrThrow()
+                                updated++
+                            }
+                        }
+                    }
+                }
+                if (panel.id == getActivePanel().id) {
+                    refreshPanelRemoteData(panel, scopes = setOf(RefreshScope.SCRIPTS))
+                }
+                Triple(created, updated, skipped)
+            }
+            onResult(result)
+        }
+    }
 }
