@@ -866,15 +866,15 @@ class QinglongV15Adapter(
             alias = alias.orEmpty(),
             autoAddCron = autoAddCron == true || autoAddCron == 1,
             autoDelCron = autoDelCron == true || autoDelCron == 1,
-            // SubscriptionStatus: 0=running, 1=idle, 2=disabled, 3=queued
-            statusText = when (status) {
-                0 -> "同步中"
-                3 -> "排队中"
-                2 -> "已禁用"
+            // SubscriptionStatus: 0=running, 1=idle, 2=disabled, 3=queued；部分青龙版本额外使用 is_disabled=1 标记禁用
+            statusText = when {
+                status == 0 -> "同步中"
+                status == 3 -> "排队中"
+                status == 2 || is_disabled == 1 -> "已禁用"
                 else -> "就绪"
             },
             isRunning = status == 0,
-            isDisabled = status == 2,
+            isDisabled = status == 2 || is_disabled == 1,
             lastRunTime = last_execution_time?.takeIf { it > 0 }
                 ?.let { sdf.format(java.util.Date(it * 1000)) }
         )

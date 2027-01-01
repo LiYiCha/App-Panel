@@ -234,6 +234,7 @@ data class QlSubscriptionItem(
     val autoAddCron: Any?,
     val autoDelCron: Any?,
     val status: Int?,
+    val is_disabled: Int? = null,
     val pull_type: String? = null,
     val proxy: String? = null,
     val sub_before: String? = null,

@@ -516,7 +516,9 @@ class BaihuPanelAdapter(
         var branch = "main"
         var whitelist = ""
         var blacklist = ""
-        var autoAddCron = true
+        var autoAddCron = false
+        var dependences = ""
+        var extensions = ""
         var targetPath = ""
         var sparsePath = ""
         var singleFile = false
@@ -536,7 +538,10 @@ class BaihuPanelAdapter(
                     branch = it.get("branch")?.takeIf { !it.isJsonNull }?.asString ?: "main"
                     whitelist = it.get("whitelist_paths")?.takeIf { !it.isJsonNull }?.asString ?: it.get("whitelist")?.takeIf { !it.isJsonNull }?.asString ?: ""
                     blacklist = it.get("blacklist")?.takeIf { !it.isJsonNull }?.asString ?: ""
-                    autoAddCron = it.get("auto_add_cron")?.takeIf { !it.isJsonNull }?.asBoolean ?: true
+                    autoAddCron = it.get("auto_add_cron")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
+                    dependences = it.get("dependence")?.takeIf { !it.isJsonNull }?.asString
+                        ?: it.get("dependences")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                    extensions = it.get("extensions")?.takeIf { !it.isJsonNull }?.asString ?: ""
                     targetPath = it.get("target_path")?.takeIf { !it.isJsonNull }?.asString ?: ""
                     sparsePath = it.get("sparse_path")?.takeIf { !it.isJsonNull }?.asString ?: it.get("path")?.takeIf { !it.isJsonNull }?.asString ?: ""
                     singleFile = it.get("single_file")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
@@ -544,7 +549,7 @@ class BaihuPanelAdapter(
                     proxyUrl = it.get("proxy_url")?.takeIf { !it.isJsonNull }?.asString ?: ""
                     authToken = it.get("auth_token")?.takeIf { !it.isJsonNull }?.asString ?: ""
                     repoDirName = it.get("repo_dir_name")?.takeIf { !it.isJsonNull }?.asString ?: it.get("repo_name")?.takeIf { !it.isJsonNull }?.asString ?: ""
-                    commentToTask = it.get("commenttotask")?.takeIf { !it.isJsonNull }?.asString == "true" || it.get("auto_add_cron")?.takeIf { !it.isJsonNull }?.asBoolean == true
+                    commentToTask = it.get("commenttotask")?.takeIf { !it.isJsonNull }?.asString == "true"
                 }
             }
         }
@@ -582,6 +587,8 @@ class BaihuPanelAdapter(
             schedule = schedule ?: "0 0 * * *",
             whitelist = whitelist,
             blacklist = blacklist,
+            dependences = dependences,
+            extensions = extensions,
             autoAddCron = autoAddCron,
             statusText = when {
                 running_status == "running" -> "同步中"
@@ -624,7 +631,8 @@ class BaihuPanelAdapter(
                 addProperty("dependence", sub.dependences)
                 addProperty("extensions", sub.extensions)
                 addProperty("auto_add_cron", sub.autoAddCron)
-                addProperty("commenttotask", if (sub.autoAddCron || sub.commentToTask) "true" else "false")
+                addProperty("auto_del_cron", sub.autoDelCron)
+                addProperty("commenttotask", if (sub.commentToTask) "true" else "false")
                 addProperty("repo_dir_name", sub.repoDirName ?: "")
             }
             val cmd = "[git] ${sub.url}"
@@ -661,7 +669,8 @@ class BaihuPanelAdapter(
                 addProperty("dependence", sub.dependences)
                 addProperty("extensions", sub.extensions)
                 addProperty("auto_add_cron", sub.autoAddCron)
-                addProperty("commenttotask", if (sub.autoAddCron || sub.commentToTask) "true" else "false")
+                addProperty("auto_del_cron", sub.autoDelCron)
+                addProperty("commenttotask", if (sub.commentToTask) "true" else "false")
                 addProperty("repo_dir_name", sub.repoDirName ?: "")
             }
             val cmd = "[git] ${sub.url}"
@@ -691,9 +700,11 @@ class BaihuPanelAdapter(
             if (res.isSuccess) anySuccess = true
             else if (firstError == null) firstError = res.exceptionOrNull()
         }
-        return if (firstError == null || anySuccess && subIds.size == 1) Result.success(true)
-        else if (firstError != null && !anySuccess) Result.failure(firstError)
-        else Result.failure(Exception("部分订阅启用失败: ${firstError?.message ?: "未知错误"}"))
+        return when {
+            firstError == null -> Result.success(true)
+            !anySuccess -> Result.failure(firstError)
+            else -> Result.failure(Exception("部分订阅启用失败: ${firstError.message ?: "未知错误"}"))
+        }
     }
     override suspend fun disableSubscription(subIds: List<String>): Result<Boolean> {
         var firstError: Throwable? = null
@@ -703,9 +714,11 @@ class BaihuPanelAdapter(
             if (res.isSuccess) anySuccess = true
             else if (firstError == null) firstError = res.exceptionOrNull()
         }
-        return if (firstError == null || anySuccess && subIds.size == 1) Result.success(true)
-        else if (firstError != null && !anySuccess) Result.failure(firstError)
-        else Result.failure(Exception("部分订阅禁用失败: ${firstError?.message ?: "未知错误"}"))
+        return when {
+            firstError == null -> Result.success(true)
+            !anySuccess -> Result.failure(firstError)
+            else -> Result.failure(Exception("部分订阅禁用失败: ${firstError.message ?: "未知错误"}"))
+        }
     }
     override suspend fun getSubscriptionLog(subId: String): Result<String> = getTaskLog(subId)
 

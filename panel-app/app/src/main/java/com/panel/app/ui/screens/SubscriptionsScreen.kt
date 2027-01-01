@@ -2,14 +2,21 @@ package com.panel.app.ui.screens
 
 import android.content.Intent
 import android.widget.Toast
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -32,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.panel.app.data.model.UnifiedSubscription
+import com.panel.app.data.model.UnifiedTask
 import com.panel.app.ui.components.ActionButtonSmall
 import com.panel.app.ui.components.VerticalScrollbar
 import com.panel.app.ui.shared.LogLineUi
@@ -61,8 +69,15 @@ fun SubscriptionsScreen(
     var isLogLoading by remember { mutableStateOf(false) }
     var isLogFollowing by remember { mutableStateOf(false) }
     var deletingSub by remember { mutableStateOf<UnifiedSubscription?>(null) }
+    var inspectingTasksSub by remember { mutableStateOf<UnifiedSubscription?>(null) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+
+    val tasksBySubId = remember(uiState.subscriptions, uiState.tasks) {
+        uiState.subscriptions.associate { sub ->
+            sub.id to findTasksForSubscription(sub, uiState.tasks)
+        }
+    }
 
     val filteredSubs = remember(searchQuery, uiState.subscriptions) {
         if (searchQuery.isBlank()) uiState.subscriptions
@@ -280,8 +295,10 @@ fun SubscriptionsScreen(
                             contentPadding = PaddingValues(top = 12.dp, bottom = 16.dp)
                         ) {
                             items(filteredSubs, key = { it.id }) { sub ->
+                                val relatedCount = tasksBySubId[sub.id]?.size ?: 0
                                 RepoSyncCard(
                                     sub = sub,
+                                    relatedTaskCount = relatedCount,
                                     isBatchMode = isBatchMode,
                                     onSelect = { viewModel.toggleSubSelection(sub.id) },
                                     onRunOrStop = {
@@ -303,6 +320,7 @@ fun SubscriptionsScreen(
                                             isLogLoading = false
                                         }
                                     },
+                                    onViewTasks = { inspectingTasksSub = sub },
                                     onEdit = { editingSub = sub },
                                     onDelete = { deletingSub = sub }
                                 )
@@ -372,6 +390,23 @@ fun SubscriptionsScreen(
         )
     }
 
+    // 关联任务分类抽屉（仅展示匹配到该订阅的任务，支持搜索、全选、二次确认删除）
+    val activeInspectSub = inspectingTasksSub
+    if (activeInspectSub != null) {
+        val relatedTasks = tasksBySubId[activeInspectSub.id].orEmpty()
+        RepoTasksSheet(
+            sub = activeInspectSub,
+            tasks = relatedTasks,
+            onDismiss = { inspectingTasksSub = null },
+            onToggleTask = { taskId, enable -> viewModel.toggleTask(taskId, enable) },
+            onDeleteTasks = { ids ->
+                if (ids.isNotEmpty()) {
+                    viewModel.batchDeleteTasks(ids)
+                }
+            }
+        )
+    }
+
     // 批量删除确认弹窗
     if (showBatchDeleteConfirm) {
         AlertDialog(
@@ -397,303 +432,550 @@ fun SubscriptionsScreen(
     }
 }
 
+/** 根据仓库 URL / 别名 / 目录名 / 目标路径 / workDir / 名称 匹配该订阅关联的任务（排除订阅自身） */
+private fun findTasksForSubscription(
+    sub: UnifiedSubscription,
+    allTasks: List<UnifiedTask>
+): List<UnifiedTask> {
+    val cleanUrl = sub.url.trim().trimEnd('/').removeSuffix(".git")
+    val repoSlug = cleanUrl.substringAfterLast('/').takeIf { it.length >= 2 }
+    val ownerRepo = cleanUrl.substringAfter("://", "")
+        .substringAfter('/', "")
+        .takeIf { it.contains('/') }
+    val ownerRepoUnderscore = ownerRepo?.replace('/', '_')
+    val ownerRepoDash = ownerRepo?.replace('/', '-')
+    val branch = sub.branch.trim().takeIf { it.isNotEmpty() }?.lowercase()
+    val pathTokens = buildSet {
+        sub.alias.trim().takeIf { it.length >= 2 }?.let {
+            add(it.lowercase())
+            if (branch != null) add("${it.lowercase()}_$branch")
+        }
+        sub.repoDirName?.trim()?.trim('/')?.takeIf { it.length >= 2 }?.let { add(it.lowercase()) }
+        sub.targetPath?.trim()?.trim('/')?.takeIf { it.length >= 2 }?.let { add(it.lowercase()) }
+        sub.sparsePath?.trim()?.trim('/')?.takeIf { it.length >= 2 }?.let { add(it.lowercase()) }
+        repoSlug?.let {
+            add(it.lowercase())
+            if (branch != null) add("${it.lowercase()}_$branch")
+        }
+        ownerRepo?.let { add(it.lowercase()) }
+        ownerRepoUnderscore?.let {
+            add(it.lowercase())
+            if (branch != null) add("${it.lowercase()}_$branch")
+        }
+        ownerRepoDash?.let {
+            add(it.lowercase())
+            if (branch != null) add("${it.lowercase()}_$branch")
+        }
+    }
+    val tagTokens = buildSet {
+        addAll(pathTokens)
+        sub.name.trim().takeIf { it.length >= 2 }?.let { add(it.lowercase()) }
+    }
+    if (tagTokens.isEmpty()) return emptyList()
+
+    // 青龙拉库目录默认为 {owner}_{repo}_{branch}/，因此允许 token 后紧跟 _分支名 再接路径分隔符
+    val pathRegexes = pathTokens.map { token ->
+        Regex("""(^|[\\/\s"'=:])${Regex.escape(token)}(_[a-z0-9._-]+)?([\\/\s"']|$)""")
+    }
+
+    return allTasks.filter { task ->
+        if (task.id == sub.id || task.taskType == "repo") return@filter false
+        val lowerCmd = task.command.lowercase()
+        val lowerWorkDir = task.workDir.orEmpty().lowercase()
+        val lowerLabels = task.labels.map { it.lowercase() }
+        val matchedLabel = lowerLabels.any { label ->
+            tagTokens.any { token -> label == token || label.contains(token) }
+        }
+        val matchedWorkDir = lowerWorkDir.isNotEmpty() && pathRegexes.any { it.containsMatchIn(lowerWorkDir) }
+        val matchedCmd = lowerCmd.isNotEmpty() && pathRegexes.any { it.containsMatchIn(lowerCmd) }
+        matchedLabel || matchedWorkDir || matchedCmd
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RepoTasksSheet(
+    sub: UnifiedSubscription,
+    tasks: List<UnifiedTask>,
+    onDismiss: () -> Unit,
+    onToggleTask: (String, Boolean) -> Unit,
+    onDeleteTasks: (List<String>) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var query by remember { mutableStateOf("") }
+    var selectedIds by remember { mutableStateOf(setOf<String>()) }
+    var deletingTask by remember { mutableStateOf<UnifiedTask?>(null) }
+    var confirmBatchDelete by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+
+    // 任务列表变化时清理失效选中项
+    LaunchedEffect(tasks) {
+        val validIds = tasks.map { it.id }.toSet()
+        selectedIds = selectedIds.intersect(validIds)
+    }
+
+    val filtered = remember(tasks, query) {
+        if (query.isBlank()) tasks
+        else {
+            val q = query.trim()
+            tasks.filter {
+                it.name.contains(q, ignoreCase = true) ||
+                    it.command.contains(q, ignoreCase = true) ||
+                    it.workDir.orEmpty().contains(q, ignoreCase = true)
+            }
+        }
+    }
+    val allSelected = filtered.isNotEmpty() && filtered.all { it.id in selectedIds }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.82f)
+                .padding(horizontal = 16.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "关联任务 (${tasks.size})",
+                        style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = sub.name,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (filtered.isNotEmpty()) {
+                    FilledTonalButton(
+                        onClick = {
+                            if (selectedIds.isEmpty()) {
+                                selectedIds = filtered.map { it.id }.toSet()
+                            }
+                            confirmBatchDelete = true
+                        },
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (selectedIds.isNotEmpty()) "删除所选 (${selectedIds.size})" else "一键全删 (${filtered.size})",
+                            fontSize = 12.sp,
+                            style = TextStyle(fontFeatureSettings = "tnum")
+                        )
+                    }
+                }
+            }
+
+            if (tasks.isNotEmpty()) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("筛选任务名称或命令...", fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    trailingIcon = {
+                        if (query.isNotEmpty()) {
+                            IconButton(onClick = { query = "" }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            selectedIds = if (allSelected) {
+                                selectedIds - filtered.map { it.id }.toSet()
+                            } else {
+                                selectedIds + filtered.map { it.id }.toSet()
+                            }
+                        }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Checkbox(
+                        checked = allSelected,
+                        onCheckedChange = { checked ->
+                            selectedIds = if (checked) {
+                                selectedIds + filtered.map { it.id }.toSet()
+                            } else {
+                                selectedIds - filtered.map { it.id }.toSet()
+                            }
+                        },
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Text(
+                        text = "全选当前列表 (${selectedIds.size}/${filtered.size})",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (filtered.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(
+                            Icons.Default.TaskAlt,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                            modifier = Modifier.size(36.dp)
+                        )
+                        Text(
+                            text = if (query.isNotBlank()) "没有匹配的关联任务" else "暂无匹配到此订阅的任务",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                        contentPadding = PaddingValues(bottom = 16.dp)
+                    ) {
+                        items(filtered, key = { it.id }) { task ->
+                            val isSelected = task.id in selectedIds
+                            Column {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            selectedIds = if (isSelected) selectedIds - task.id else selectedIds + task.id
+                                        }
+                                        .padding(vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Checkbox(
+                                        checked = isSelected,
+                                        onCheckedChange = { checked ->
+                                            selectedIds = if (checked) selectedIds + task.id else selectedIds - task.id
+                                        },
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = task.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = if (task.isDisabled) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+                                            else MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = task.command,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onToggleTask(task.id, task.isDisabled) },
+                                        modifier = Modifier.size(36.dp)
+                                    ) {
+                                        Icon(
+                                            if (task.isDisabled) Icons.Default.CheckCircleOutline else Icons.Default.Block,
+                                            contentDescription = if (task.isDisabled) "启用" else "禁用",
+                                            tint = if (task.isDisabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { deletingTask = task },
+                                        modifier = Modifier.size(36.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.DeleteOutline,
+                                            contentDescription = "删除",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                            }
+                        }
+                    }
+                    VerticalScrollbar(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .padding(vertical = 4.dp)
+                    )
+                }
+            }
+        }
+    }
+
+    val singleTarget = deletingTask
+    if (singleTarget != null) {
+        AlertDialog(
+            onDismissRequest = { deletingTask = null },
+            title = { Text("确认删除任务", fontSize = 16.sp) },
+            text = {
+                Text(
+                    "确定删除任务 [${singleTarget.name}]？该操作不可撤销。",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteTasks(listOf(singleTarget.id))
+                        deletingTask = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("确认删除")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingTask = null }) { Text("取消") }
+            }
+        )
+    }
+
+    if (confirmBatchDelete) {
+        val targetIds = if (selectedIds.isNotEmpty()) selectedIds.toList() else filtered.map { it.id }
+        AlertDialog(
+            onDismissRequest = { confirmBatchDelete = false },
+            title = { Text("确认批量删除任务", fontSize = 16.sp) },
+            text = {
+                Text(
+                    "将删除与 [${sub.name}] 关联的 ${targetIds.size} 个任务，操作不可撤销。",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteTasks(targetIds)
+                        selectedIds = emptySet()
+                        confirmBatchDelete = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("确认删除 (${targetIds.size})")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBatchDelete = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
 @Composable
 fun RepoSyncCard(
     sub: UnifiedSubscription,
+    relatedTaskCount: Int = 0,
     isBatchMode: Boolean,
     onSelect: () -> Unit,
     onRunOrStop: () -> Unit,
     onToggleEnabled: () -> Unit,
     onViewLog: () -> Unit,
+    onViewTasks: () -> Unit = {},
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && isBatchMode) 0.98f else 1f,
+        animationSpec = spring(dampingRatio = 0.75f, stiffness = 900f),
+        label = "repoCardScale"
+    )
 
     val isRunning = sub.isRunning
+    val isDisabled = sub.isDisabled
     val statusColor = when {
         isRunning -> MaterialTheme.colorScheme.secondary
-        sub.isDisabled -> MaterialTheme.colorScheme.error
+        isDisabled -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.primary
     }
+    val statusContainer = when {
+        isRunning -> MaterialTheme.colorScheme.secondaryContainer
+        isDisabled -> MaterialTheme.colorScheme.errorContainer
+        else -> MaterialTheme.colorScheme.primaryContainer
+    }
+    val statusContent = when {
+        isRunning -> MaterialTheme.colorScheme.onSecondaryContainer
+        isDisabled -> MaterialTheme.colorScheme.onErrorContainer
+        else -> MaterialTheme.colorScheme.onPrimaryContainer
+    }
+    val cronDesc = remember(sub.schedule) { CronExpressionDescriber.describe(sub.schedule) }
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = isBatchMode) { onSelect() },
-        shape = RoundedCornerShape(12.dp),
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clickable(
+                enabled = isBatchMode,
+                interactionSource = interactionSource,
+                indication = null
+            ) { onSelect() },
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (isRunning) MaterialTheme.colorScheme.secondary.copy(alpha = 0.04f) else MaterialTheme.colorScheme.surface
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
         ),
-        border = if (isRunning) androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f))
-                 else if (sub.selected && isBatchMode) androidx.compose.foundation.BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
-                 else androidx.compose.foundation.BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+        border = when {
+            sub.selected && isBatchMode -> BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+            isRunning -> BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f))
+            else -> null
+        }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // 1. 名称行：图标/复选框 + 名称（独占一行，保证名称始终可见）
+            // 1. 头部：状态点/复选框 + 仓库名称 + 状态胶囊
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 if (isBatchMode) {
                     Checkbox(
                         checked = sub.selected,
                         onCheckedChange = { onSelect() },
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(22.dp)
                     )
                 } else {
-                    Icon(
-                        Icons.Default.ForkRight,
-                        contentDescription = null,
-                        tint = statusColor,
-                        modifier = Modifier.size(18.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .background(statusColor, CircleShape)
                     )
                 }
 
                 Text(
                     text = sub.name,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).widthIn(min = 0.dp)
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (isDisabled) 0.58f else 1f),
+                    modifier = Modifier.weight(1f)
                 )
-            }
 
-            // 2. 状态徽标 + 分支标签 + 操作按钮
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f).widthIn(min = 0.dp)
+                Surface(
+                    color = statusContainer,
+                    shape = RoundedCornerShape(50)
                 ) {
-                    // 状态徽标
-                    Surface(
-                        color = when {
-                            isRunning -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.15f)
-                            sub.isDisabled -> MaterialTheme.colorScheme.error.copy(alpha = 0.15f)
-                            else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                    Text(
+                        text = when {
+                            isRunning -> "同步中"
+                            isDisabled -> "已禁用"
+                            else -> "就绪"
                         },
-                        shape = RoundedCornerShape(4.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            if (isRunning) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(5.dp)
-                                        .background(MaterialTheme.colorScheme.secondary, CircleShape)
-                                )
-                            }
-                            Text(
-                                text = if (isRunning) "同步中" else if (sub.isDisabled) "已禁用" else "就绪",
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = statusColor
-                            )
-                        }
-                    }
-
-                    // 分支标签
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                        shape = RoundedCornerShape(4.dp)
-                    ) {
-                        Text(
-                            text = sub.branch.ifBlank { "main" },
-                            fontSize = 9.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .widthIn(max = 68.dp)
-                                .padding(horizontal = 4.dp, vertical = 1.dp)
-                        )
-                    }
-                }
-
-                // 操作按钮区
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    ActionButtonSmall(
-                        icon = if (isRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
-                        label = if (isRunning) "停止" else "同步",
-                        tint = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
-                        onClick = onRunOrStop
-                    )
-                    ActionButtonSmall(
-                        icon = if (sub.isDisabled) Icons.Default.CheckCircleOutline else Icons.Default.Block,
-                        label = if (sub.isDisabled) "启用" else "禁用",
-                        tint = if (sub.isDisabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        onClick = onToggleEnabled
-                    )
-                    ActionButtonSmall(
-                        icon = Icons.AutoMirrored.Filled.Notes,
-                        label = "日志",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        onClick = onViewLog
-                    )
-                    ActionButtonSmall(
-                        icon = Icons.Default.Edit,
-                        label = "编辑",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        onClick = onEdit
-                    )
-                    ActionButtonSmall(
-                        icon = Icons.Default.Delete,
-                        label = "删除",
-                        tint = MaterialTheme.colorScheme.error,
-                        onClick = onDelete
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = statusContent,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.5.dp)
                     )
                 }
             }
 
-            // 3. 仓库地址行（增加 weight 约束，防止长地址挤压复制图标）
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                shape = RoundedCornerShape(6.dp),
+            // 2. 仓库地址（无嵌套卡片，仅清爽等宽行 + 点击复制）+ 分支标签
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable {
                         clipboardManager.setText(AnnotatedString(sub.url))
                         Toast.makeText(context, "仓库地址已复制", Toast.LENGTH_SHORT).show()
-                    }
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                Icon(
+                    Icons.Default.ForkRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = sub.url,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (isDisabled) 0.6f else 0.92f),
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(6.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = "git",
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 9.sp,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = sub.url,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Icon(
-                        Icons.Default.ContentCopy,
-                        contentDescription = "复制地址",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                        modifier = Modifier.size(12.dp)
+                    Text(
+                        text = sub.branch.ifBlank { "main" },
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .widthIn(max = 72.dp)
+                            .padding(horizontal = 6.dp, vertical = 1.5.dp)
                     )
                 }
             }
 
-            // 4. 配置规则与属性标签（横向滚动 + 最大宽度限制，避免长白名单/黑名单破损布局）
-            val hasTags = sub.autoAddCron || sub.whitelist.isNotBlank() || sub.blacklist.isNotBlank() || sub.languages.isNotEmpty() || sub.location.isNotBlank()
-            if (hasTags) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (sub.autoAddCron) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
-                            shape = RoundedCornerShape(3.dp)
-                        ) {
-                            Text(
-                                text = "自动添加任务",
-                                fontSize = 9.sp,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                            )
-                        }
-                    }
-                    if (sub.whitelist.isNotBlank()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f),
-                            shape = RoundedCornerShape(3.dp)
-                        ) {
-                            Text(
-                                text = "白名单: ${sub.whitelist}",
-                                fontSize = 9.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                modifier = Modifier
-                                    .widthIn(max = 140.dp)
-                                    .padding(horizontal = 4.dp, vertical = 1.dp)
-                            )
-                        }
-                    }
-                    if (sub.blacklist.isNotBlank()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f),
-                            shape = RoundedCornerShape(3.dp)
-                        ) {
-                            Text(
-                                text = "黑名单: ${sub.blacklist}",
-                                fontSize = 9.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier
-                                    .widthIn(max = 140.dp)
-                                    .padding(horizontal = 4.dp, vertical = 1.dp)
-                            )
-                        }
-                    }
-                    sub.languages.forEach { lang ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
-                            shape = RoundedCornerShape(3.dp)
-                        ) {
-                            Text(
-                                text = lang,
-                                fontSize = 9.sp,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 5. 定时调度与最近执行状态（两端加装权重限制，超长时自然截断）
+            // 3. 调度时间 & 关键元数据
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -703,52 +985,177 @@ fun RepoSyncCard(
                     Icon(
                         Icons.Default.Schedule,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(12.dp)
+                        tint = if (isDisabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(13.dp)
                     )
                     Text(
                         text = sub.schedule,
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.primary
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        color = if (isDisabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
                     )
-                    val cronDesc = remember(sub.schedule) { CronExpressionDescriber.describe(sub.schedule) }
                     if (cronDesc.isNotBlank()) {
                         Text(
-                            text = "($cronDesc)",
+                            text = "· $cronDesc",
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                    }
+                }
+                if (!sub.lastRunTime.isNullOrBlank() && sub.lastRunTime != "--") {
+                    Text(
+                        text = sub.lastRunTime,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                        modifier = Modifier.padding(start = 8.dp)
+                    )
+                }
+            }
+
+            // 4. 属性标签与「关联任务」入口（横向滚动，永不撑破布局）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = if (relatedTaskCount > 0) MaterialTheme.colorScheme.secondaryContainer
+                    else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.clickable { onViewTasks() }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.FolderCopy,
+                            contentDescription = null,
+                            tint = if (relatedTaskCount > 0) MaterialTheme.colorScheme.onSecondaryContainer
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = "关联任务 $relatedTaskCount",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                            color = if (relatedTaskCount > 0) MaterialTheme.colorScheme.onSecondaryContainer
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (sub.autoAddCron || sub.commentToTask) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.75f),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = "自动创建任务",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.5.dp)
+                        )
+                    }
+                }
+                if (sub.whitelist.isNotBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = "白: ${sub.whitelist}",
                             fontSize = 10.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .widthIn(max = 120.dp)
+                                .padding(horizontal = 6.dp, vertical = 2.5.dp)
                         )
                     }
                 }
-
-                Spacer(Modifier.width(6.dp))
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (!sub.lastRunTime.isNullOrBlank() && sub.lastRunTime != "--") {
+                if (sub.blacklist.isNotBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
                         Text(
-                            text = "上: ${sub.lastRunTime}",
-                            fontSize = 9.sp,
+                            text = "黑: ${sub.blacklist}",
+                            fontSize = 10.sp,
                             maxLines = 1,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    if (!sub.nextRunTime.isNullOrBlank() && sub.nextRunTime != "--") {
-                        Text(
-                            text = "下: ${sub.nextRunTime}",
-                            fontSize = 9.sp,
-                            maxLines = 1,
-                            color = MaterialTheme.colorScheme.outline
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .widthIn(max = 120.dp)
+                                .padding(horizontal = 6.dp, vertical = 2.5.dp)
                         )
                     }
                 }
+                sub.languages.forEach { lang ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = lang,
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.5.dp)
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            // 5. 底部均匀操作栏（五项等宽热区，触控清晰不误点）
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ActionButtonSmall(
+                    icon = if (isRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
+                    label = if (isRunning) "停止" else "同步",
+                    tint = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
+                    onClick = onRunOrStop
+                )
+                ActionButtonSmall(
+                    icon = if (isDisabled) Icons.Default.CheckCircleOutline else Icons.Default.Block,
+                    label = if (isDisabled) "启用" else "禁用",
+                    tint = if (isDisabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    onClick = onToggleEnabled
+                )
+                ActionButtonSmall(
+                    icon = Icons.AutoMirrored.Filled.Notes,
+                    label = "日志",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    onClick = onViewLog
+                )
+                ActionButtonSmall(
+                    icon = Icons.Default.Edit,
+                    label = "编辑",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    onClick = onEdit
+                )
+                ActionButtonSmall(
+                    icon = Icons.Default.DeleteOutline,
+                    label = "删除",
+                    tint = MaterialTheme.colorScheme.error,
+                    onClick = onDelete
+                )
             }
         }
     }
@@ -769,8 +1176,6 @@ fun SubscriptionDialog(
     var extensions by remember { mutableStateOf(initial?.extensions ?: "") }
     var alias by remember { mutableStateOf(initial?.alias ?: "") }
     var targetPath by remember { mutableStateOf(initial?.targetPath ?: "") }
-    var autoAddCron by remember { mutableStateOf(initial?.autoAddCron ?: true) }
-    var autoDelCron by remember { mutableStateOf(initial?.autoDelCron ?: true) }
     var type by remember { mutableStateOf(initial?.type ?: "public-repo") }
 
     // 白虎面板高级配置字段
@@ -781,7 +1186,6 @@ fun SubscriptionDialog(
         initial?.sparsePath?.isNotEmpty() == true ||
         initial?.singleFile == true ||
         initial?.repoDirName?.isNotEmpty() == true ||
-        initial?.commentToTask == true ||
         initial?.dependences?.isNotEmpty() == true
     ) }
     var proxy by remember { mutableStateOf(initial?.proxy ?: "none") }
@@ -790,7 +1194,6 @@ fun SubscriptionDialog(
     var sparsePath by remember { mutableStateOf(initial?.sparsePath ?: "") }
     var singleFile by remember { mutableStateOf(initial?.singleFile ?: false) }
     var repoDirName by remember { mutableStateOf(initial?.repoDirName ?: "") }
-    var commentToTask by remember { mutableStateOf(initial?.commentToTask ?: false) }
     var dependences by remember { mutableStateOf(initial?.dependences ?: "") }
 
     val cronDesc = remember(schedule) {
@@ -883,6 +1286,7 @@ fun SubscriptionDialog(
                     value = whitelist,
                     onValueChange = { whitelist = it },
                     label = { Text("白名单关键词 (选填)") },
+                    placeholder = { Text("多个用 | 分隔，留空不限制") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -891,6 +1295,7 @@ fun SubscriptionDialog(
                     value = blacklist,
                     onValueChange = { blacklist = it },
                     label = { Text("黑名单关键词 (选填)") },
+                    placeholder = { Text("多个用 | 分隔，例如 test|backup") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -898,7 +1303,8 @@ fun SubscriptionDialog(
                 OutlinedTextField(
                     value = extensions,
                     onValueChange = { extensions = it },
-                    label = { Text("脚本后缀 (选填，逗号分隔)") },
+                    label = { Text("脚本后缀 (选填，空格分隔)") },
+                    placeholder = { Text("例如 js py sh") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -907,20 +1313,10 @@ fun SubscriptionDialog(
                     value = targetPath,
                     onValueChange = { targetPath = it },
                     label = { Text("目标路径 (选填)") },
+                    placeholder = { Text("留空使用默认目录") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = autoAddCron, onCheckedChange = { autoAddCron = it })
-                    Spacer(Modifier.width(4.dp))
-                    Text("自动识别注释并添加定时任务", fontSize = 11.sp)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = autoDelCron, onCheckedChange = { autoDelCron = it })
-                    Spacer(Modifier.width(4.dp))
-                    Text("自动删除失效同步任务", fontSize = 11.sp)
-                }
 
                 // 高级同步与代理配置折叠项
                 Row(
@@ -1004,12 +1400,6 @@ fun SubscriptionDialog(
                         Spacer(Modifier.width(4.dp))
                         Text("单文件下载模式 (single_file)", fontSize = 11.sp)
                     }
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = commentToTask, onCheckedChange = { commentToTask = it })
-                        Spacer(Modifier.width(4.dp))
-                        Text("识别注释自动转换为任务 (commenttotask)", fontSize = 11.sp)
-                    }
                 }
             }
         },
@@ -1030,15 +1420,16 @@ fun SubscriptionDialog(
                             extensions = extensions.trim(),
                             alias = alias.trim(),
                             targetPath = if (targetPath.isBlank()) null else targetPath.trim(),
-                            autoAddCron = autoAddCron,
-                            autoDelCron = autoDelCron,
+                            autoAddCron = false,
+                            autoDelCron = false,
+                            isDisabled = initial?.isDisabled ?: false,
                             proxy = if (proxy == "none" && proxyUrl.isBlank()) null else proxy,
                             proxyUrl = if (proxyUrl.isBlank()) null else proxyUrl.trim(),
                             authToken = if (authToken.isBlank()) null else authToken.trim(),
                             sparsePath = if (sparsePath.isBlank()) null else sparsePath.trim(),
                             singleFile = singleFile,
                             repoDirName = if (repoDirName.isBlank()) null else repoDirName.trim(),
-                            commentToTask = commentToTask
+                            commentToTask = false
                         )
                         onConfirm(sub)
                     }

@@ -71,8 +71,8 @@ data class UnifiedSubscription(
     val dependences: String = "",     // 依赖文件
     val extensions: String = "",      // 脚本后缀
     val alias: String = "",           // 唯一别名
-    val autoAddCron: Boolean = true,  // 自动添加定时任务
-    val autoDelCron: Boolean = true,  // 自动删除失效任务
+    val autoAddCron: Boolean = false,  // 自动添加定时任务
+    val autoDelCron: Boolean = false,  // 自动删除失效任务
     val statusText: String = "就绪",
     val isRunning: Boolean = false,
     val isDisabled: Boolean = false,
