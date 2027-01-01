@@ -945,6 +945,20 @@ class QinglongV15Adapter(
         return api.stopSubscriptions(getAuthHeader(), ids).unwrap("停止订阅失败").map { true }
     }
 
+    override suspend fun enableSubscription(subIds: List<String>): Result<Boolean> {
+        ensureAuth()
+        val ids = QinglongApiHelpers.toIds(subIds)
+        if (ids.isEmpty()) return Result.failure(Exception("订阅 ID 无效"))
+        return api.enableSubscriptions(getAuthHeader(), ids).unwrap("启用订阅失败").map { true }
+    }
+
+    override suspend fun disableSubscription(subIds: List<String>): Result<Boolean> {
+        ensureAuth()
+        val ids = QinglongApiHelpers.toIds(subIds)
+        if (ids.isEmpty()) return Result.failure(Exception("订阅 ID 无效"))
+        return api.disableSubscriptions(getAuthHeader(), ids).unwrap("禁用订阅失败").map { true }
+    }
+
     override suspend fun getSubscriptionLog(subId: String): Result<String> {
         ensureAuth()
         return api.getSubscriptionLog(getAuthHeader(), subId, tail = true)

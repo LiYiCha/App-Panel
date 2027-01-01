@@ -51,6 +51,10 @@ interface IPanelAdapter {
     suspend fun deleteSubscription(subIds: List<String>): Result<Boolean>
     suspend fun runSubscription(subIds: List<String>): Result<Boolean>
     suspend fun stopSubscription(subIds: List<String>): Result<Boolean>
+    suspend fun enableSubscription(subIds: List<String>): Result<Boolean> =
+        Result.failure(Exception("当前面板不支持启用订阅"))
+    suspend fun disableSubscription(subIds: List<String>): Result<Boolean> =
+        Result.failure(Exception("当前面板不支持禁用订阅"))
     suspend fun getSubscriptionLog(subId: String): Result<String>
 
     // 4. 环境变量 (Envs)

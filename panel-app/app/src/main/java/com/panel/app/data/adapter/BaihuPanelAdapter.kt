@@ -683,6 +683,30 @@ class BaihuPanelAdapter(
     override suspend fun deleteSubscription(subIds: List<String>): Result<Boolean> = deleteTask(subIds)
     override suspend fun runSubscription(subIds: List<String>): Result<Boolean> = runTask(subIds)
     override suspend fun stopSubscription(subIds: List<String>): Result<Boolean> = stopTask(subIds)
+    override suspend fun enableSubscription(subIds: List<String>): Result<Boolean> {
+        var firstError: Throwable? = null
+        var anySuccess = false
+        for (id in subIds) {
+            val res = toggleTask(id, true)
+            if (res.isSuccess) anySuccess = true
+            else if (firstError == null) firstError = res.exceptionOrNull()
+        }
+        return if (firstError == null || anySuccess && subIds.size == 1) Result.success(true)
+        else if (firstError != null && !anySuccess) Result.failure(firstError)
+        else Result.failure(Exception("部分订阅启用失败: ${firstError?.message ?: "未知错误"}"))
+    }
+    override suspend fun disableSubscription(subIds: List<String>): Result<Boolean> {
+        var firstError: Throwable? = null
+        var anySuccess = false
+        for (id in subIds) {
+            val res = toggleTask(id, false)
+            if (res.isSuccess) anySuccess = true
+            else if (firstError == null) firstError = res.exceptionOrNull()
+        }
+        return if (firstError == null || anySuccess && subIds.size == 1) Result.success(true)
+        else if (firstError != null && !anySuccess) Result.failure(firstError)
+        else Result.failure(Exception("部分订阅禁用失败: ${firstError?.message ?: "未知错误"}"))
+    }
     override suspend fun getSubscriptionLog(subId: String): Result<String> = getTaskLog(subId)
 
     // ---------------------------------------------------------------- 3. 环境变量

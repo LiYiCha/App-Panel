@@ -316,6 +316,12 @@ class QinglongV10Adapter(
     override suspend fun stopSubscription(subIds: List<String>): Result<Boolean> =
         Result.failure(Exception("青龙 2.10 无订阅模块"))
 
+    override suspend fun enableSubscription(subIds: List<String>): Result<Boolean> =
+        Result.failure(Exception("青龙 2.10 无订阅模块"))
+
+    override suspend fun disableSubscription(subIds: List<String>): Result<Boolean> =
+        Result.failure(Exception("青龙 2.10 无订阅模块"))
+
     override suspend fun getSubscriptionLog(subId: String): Result<String> =
         Result.failure(Exception("青龙 2.10 无订阅模块"))
 

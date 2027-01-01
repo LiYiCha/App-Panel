@@ -1,11 +1,13 @@
 package com.panel.app.ui.screens
 
+import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.text.style.TextOverflow
@@ -31,6 +33,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.panel.app.data.model.UnifiedSubscription
 import com.panel.app.ui.components.ActionButtonSmall
+import com.panel.app.ui.components.VerticalScrollbar
+import com.panel.app.ui.shared.LogLineUi
+import com.panel.app.ui.shared.LogPage
 import com.panel.app.ui.viewmodel.MainViewModel
 import com.panel.app.util.CronExpressionDescriber
 
@@ -51,11 +56,13 @@ fun SubscriptionsScreen(
     var searchQuery by remember { mutableStateOf("") }
     var isBatchMode by remember { mutableStateOf(false) }
     var editingSub by remember { mutableStateOf<UnifiedSubscription?>(null) }
-    var viewLogSubId by remember { mutableStateOf<String?>(null) }
+    var viewLogSub by remember { mutableStateOf<UnifiedSubscription?>(null) }
     var subLogContent by remember { mutableStateOf("") }
     var isLogLoading by remember { mutableStateOf(false) }
+    var isLogFollowing by remember { mutableStateOf(false) }
     var deletingSub by remember { mutableStateOf<UnifiedSubscription?>(null) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
 
     val filteredSubs = remember(searchQuery, uiState.subscriptions) {
         if (searchQuery.isBlank()) uiState.subscriptions
@@ -69,6 +76,47 @@ fun SubscriptionsScreen(
 
     val selectedSubs = remember(uiState.subscriptions) { uiState.subscriptions.filter { it.selected } }
     val allSelected = remember(filteredSubs, selectedSubs) { filteredSubs.isNotEmpty() && filteredSubs.all { it.selected } }
+
+    // 查看订阅同步日志（复用共享全屏 LogPage：支持搜索、双指缩放字号、滑块、复制/分享/刷新）
+    val activeLogSub = viewLogSub
+    if (activeLogSub != null) {
+        val logLines = remember(subLogContent) {
+            if (subLogContent.isBlank()) emptyList()
+            else subLogContent.lines().map { LogLineUi(text = it) }
+        }
+        LogPage(
+            title = activeLogSub.name,
+            subtitle = activeLogSub.url,
+            lines = logLines,
+            isLoading = isLogLoading,
+            isFollowing = isLogFollowing,
+            onToggleFollowing = { isLogFollowing = !isLogFollowing },
+            emptyText = "暂无同步日志",
+            onBack = { viewLogSub = null },
+            onRefresh = {
+                isLogLoading = true
+                viewModel.getSubscriptionLog(activeLogSub.id) { log ->
+                    subLogContent = log
+                    isLogLoading = false
+                }
+            },
+            onCopyAll = { lines ->
+                val text = lines.joinToString("\n")
+                clipboardManager.setText(AnnotatedString(text))
+                Toast.makeText(context, "日志已复制到剪贴板", Toast.LENGTH_SHORT).show()
+            },
+            onShareAll = { lines ->
+                val text = lines.joinToString("\n")
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "${activeLogSub.name} 同步日志")
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+                context.startActivity(Intent.createChooser(intent, "分享同步日志"))
+            }
+        )
+        return
+    }
 
     Scaffold(
         topBar = {
@@ -146,6 +194,28 @@ fun SubscriptionsScreen(
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (isBatchMode && selectedSubs.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.batchToggleSubscriptions(selectedSubs.map { it.id }, enable = true)
+                            isBatchMode = false
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(30.dp),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("启用", fontSize = 11.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.batchToggleSubscriptions(selectedSubs.map { it.id }, enable = false)
+                            isBatchMode = false
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(30.dp),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("禁用", fontSize = 11.sp)
+                    }
                     Button(
                         onClick = { showBatchDeleteConfirm = true },
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
@@ -157,20 +227,20 @@ fun SubscriptionsScreen(
                         Spacer(Modifier.width(4.dp))
                         Text("删除 (${selectedSubs.size})", fontSize = 11.sp)
                     }
-                }
-
-                Button(
-                    onClick = {
-                        localShowCreateDialog = true
-                        onCreateClick()
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                    modifier = Modifier.height(30.dp),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("新增订阅", fontSize = 11.sp)
+                } else {
+                    Button(
+                        onClick = {
+                            localShowCreateDialog = true
+                            onCreateClick()
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        modifier = Modifier.height(30.dp),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("新增订阅", fontSize = 11.sp)
+                    }
                 }
             }
         }
@@ -200,35 +270,50 @@ fun SubscriptionsScreen(
                         }
                     }
                 } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxHeight(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(top = 16.dp, bottom = 16.dp)
-                    ) {
-                        items(filteredSubs, key = { it.id }) { sub ->
-                            RepoSyncCard(
-                                sub = sub,
-                                isBatchMode = isBatchMode,
-                                onSelect = { viewModel.toggleSubSelection(sub.id) },
-                                onRunOrStop = {
-                                    if (sub.isRunning) {
-                                        viewModel.stopSubscription(sub.id)
-                                    } else {
-                                        viewModel.runSubscription(sub.id)
-                                    }
-                                },
-                                onViewLog = {
-                                    viewLogSubId = sub.id
-                                    isLogLoading = true
-                                    viewModel.getSubscriptionLog(sub.id) { log ->
-                                        subLogContent = log
-                                        isLogLoading = false
-                                    }
-                                },
-                                onEdit = { editingSub = sub },
-                                onDelete = { deletingSub = sub }
-                            )
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(top = 12.dp, bottom = 16.dp)
+                        ) {
+                            items(filteredSubs, key = { it.id }) { sub ->
+                                RepoSyncCard(
+                                    sub = sub,
+                                    isBatchMode = isBatchMode,
+                                    onSelect = { viewModel.toggleSubSelection(sub.id) },
+                                    onRunOrStop = {
+                                        if (sub.isRunning) {
+                                            viewModel.stopSubscription(sub.id)
+                                        } else {
+                                            viewModel.runSubscription(sub.id)
+                                        }
+                                    },
+                                    onToggleEnabled = {
+                                        viewModel.toggleSubscription(sub.id, enable = sub.isDisabled)
+                                    },
+                                    onViewLog = {
+                                        viewLogSub = sub
+                                        subLogContent = ""
+                                        isLogLoading = true
+                                        viewModel.getSubscriptionLog(sub.id) { log ->
+                                            subLogContent = log
+                                            isLogLoading = false
+                                        }
+                                    },
+                                    onEdit = { editingSub = sub },
+                                    onDelete = { deletingSub = sub }
+                                )
+                            }
                         }
+                        VerticalScrollbar(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .padding(vertical = 4.dp)
+                        )
                     }
                 }
             }
@@ -310,51 +395,6 @@ fun SubscriptionsScreen(
             }
         )
     }
-
-    // 查看拉取日志弹窗
-    if (viewLogSubId != null) {
-        AlertDialog(
-            onDismissRequest = { viewLogSubId = null },
-            title = { Text("同步日志", fontSize = 15.sp) },
-            text = {
-                Box(modifier = Modifier.fillMaxWidth().heightIn(min = 100.dp, max = 360.dp)) {
-                    if (isLogLoading) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(modifier = Modifier.size(32.dp))
-                        }
-                    } else {
-                        OutlinedTextField(
-                            value = subLogContent.ifBlank { "暂无同步日志" },
-                            onValueChange = {},
-                            readOnly = true,
-                            textStyle = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp
-                            ),
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (subLogContent.isNotEmpty()) {
-                            clipboardManager.setText(AnnotatedString(subLogContent))
-                            Toast.makeText(context, "日志已复制到剪贴板", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("复制")
-                }
-            },
-            dismissButton = {
-                Button(onClick = { viewLogSubId = null }) { Text("关闭") }
-            }
-        )
-    }
 }
 
 @Composable
@@ -363,6 +403,7 @@ fun RepoSyncCard(
     isBatchMode: Boolean,
     onSelect: () -> Unit,
     onRunOrStop: () -> Unit,
+    onToggleEnabled: () -> Unit,
     onViewLog: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
@@ -497,6 +538,12 @@ fun RepoSyncCard(
                         label = if (isRunning) "停止" else "同步",
                         tint = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
                         onClick = onRunOrStop
+                    )
+                    ActionButtonSmall(
+                        icon = if (sub.isDisabled) Icons.Default.CheckCircleOutline else Icons.Default.Block,
+                        label = if (sub.isDisabled) "启用" else "禁用",
+                        tint = if (sub.isDisabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        onClick = onToggleEnabled
                     )
                     ActionButtonSmall(
                         icon = Icons.AutoMirrored.Filled.Notes,
@@ -770,8 +817,10 @@ fun SubscriptionDialog(
                 OutlinedTextField(
                     value = url,
                     onValueChange = {
-                        if (name.isEmpty() && it.contains("/")) {
-                            name = it.substringAfterLast("/").removeSuffix(".git")
+                        url = it
+                        val trimmed = it.trim().trimEnd('/')
+                        if (name.isEmpty() && trimmed.contains("/")) {
+                            name = trimmed.substringAfterLast("/").removeSuffix(".git")
                         }
                     },
                     label = { Text("仓库地址 (Git URL)") },

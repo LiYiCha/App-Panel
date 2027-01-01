@@ -1709,7 +1709,8 @@ class MainViewModel @Inject constructor(
             if (res.isSuccess) {
                 _uiState.value = _uiState.value.copy(toastMessage = "订阅 [${sub.name}] 保存成功！")
             } else {
-                _uiState.value = _uiState.value.copy(toastMessage = "订阅已保存")
+                val err = res.exceptionOrNull()?.message ?: "未知错误"
+                _uiState.value = _uiState.value.copy(toastMessage = "订阅创建失败：$err")
             }
             // 白虎的"订阅"就是 type=repo 的任务，其任务列表接口不筛 type，
             // 因此订阅的增删会同时反映在订阅页和任务页，两边都要刷
@@ -1723,9 +1724,47 @@ class MainViewModel @Inject constructor(
             if (res.isSuccess) {
                 _uiState.value = _uiState.value.copy(toastMessage = "仓库任务 [${sub.name}] 更新成功！")
             } else {
-                _uiState.value = _uiState.value.copy(toastMessage = "仓库任务已更新")
+                val err = res.exceptionOrNull()?.message ?: "未知错误"
+                _uiState.value = _uiState.value.copy(toastMessage = "仓库任务更新失败：$err")
             }
             refreshPanelRemoteData(getActivePanel(), scopes = setOf(RefreshScope.SUBS, RefreshScope.TASKS))
+        }
+    }
+
+    fun toggleSubscription(subId: String, enable: Boolean) {
+        batchToggleSubscriptions(listOf(subId), enable)
+    }
+
+    fun batchToggleSubscriptions(subIds: List<String>, enable: Boolean) {
+        if (subIds.isEmpty()) return
+        val idSet = subIds.toSet()
+        val prevList = _uiState.value.subscriptions
+        val optimistic = prevList.map { sub ->
+            if (sub.id in idSet) sub.copy(
+                isDisabled = !enable,
+                isRunning = if (enable) sub.isRunning else false,
+                statusText = if (enable) "空闲" else "已禁用"
+            ) else sub
+        }
+        _uiState.value = _uiState.value.copy(subscriptions = optimistic)
+        viewModelScope.launch {
+            val adapter = repository.getAdapter(getActivePanel())
+            val res = if (enable) adapter.enableSubscription(subIds) else adapter.disableSubscription(subIds)
+            if (res.isSuccess) {
+                val msg = if (subIds.size == 1) {
+                    if (enable) "订阅已启用" else "订阅已禁用"
+                } else {
+                    if (enable) "已启用 ${subIds.size} 个订阅" else "已禁用 ${subIds.size} 个订阅"
+                }
+                _uiState.value = _uiState.value.copy(toastMessage = msg)
+                refreshPanelRemoteData(getActivePanel(), scopes = setOf(RefreshScope.SUBS, RefreshScope.TASKS))
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "操作失败"
+                _uiState.value = _uiState.value.copy(
+                    subscriptions = prevList,
+                    toastMessage = (if (enable) "启用失败：" else "禁用失败：") + err
+                )
+            }
         }
     }
 
