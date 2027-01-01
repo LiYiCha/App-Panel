@@ -144,7 +144,7 @@ object QinglongApiHelpers {
     }
 
     fun formatBytes(bytes: Long?): String? {
-        if (bytes == null || bytes <= 0) return null
+        if (bytes == null || bytes < 0) return null
         return when {
             bytes < 1024 -> "$bytes B"
             bytes < 1024L * 1024 -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)

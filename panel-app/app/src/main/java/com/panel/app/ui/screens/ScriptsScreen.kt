@@ -612,6 +612,29 @@ fun ScriptsScreen(
 
     // 远程文件详情弹窗（文件名 / 路径 / 类型 / 大小 / 完整修改时间 / 快捷操作）
     detailNode?.let { node ->
+        var computedSize by remember(node.path) { mutableStateOf<String?>(null) }
+        var isMeasuringSize by remember(node.path) { mutableStateOf(false) }
+        val needsRemoteMeasure = !node.isDir && (node.size.isNullOrBlank() || node.size == "-")
+
+        LaunchedEffect(node.path, needsRemoteMeasure) {
+            if (needsRemoteMeasure) {
+                isMeasuringSize = true
+                viewModel.readScript(node.path) { content ->
+                    val bytes = content.toByteArray(Charsets.UTF_8).size.toLong()
+                    val formatted = com.panel.app.data.adapter.QinglongApiHelpers.formatBytes(bytes)
+                    val lineCount = if (content.isEmpty()) 0 else content.count { it == '\n' } + 1
+                    computedSize = if (formatted != null) "$formatted · $lineCount 行" else "-"
+                    isMeasuringSize = false
+                }
+            }
+        }
+
+        val displaySize = when {
+            !needsRemoteMeasure -> node.size ?: "-"
+            computedSize != null -> computedSize!!
+            isMeasuringSize -> "计算中..."
+            else -> "-"
+        }
         val fullTime = remember(node.mtime) {
             val t = node.mtime
             if (t == null || t <= 0L) "面板未返回"
@@ -635,7 +658,10 @@ fun ScriptsScreen(
             onDismissRequest = { detailNode = null },
             title = { Text("文件详情", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     @Composable
                     fun InfoLine(label: String, value: String, mono: Boolean = false) {
                         Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -651,7 +677,7 @@ fun ScriptsScreen(
                     InfoLine("文件名", node.name, mono = true)
                     InfoLine("完整路径", node.path, mono = true)
                     InfoLine("文件类型", fileType)
-                    InfoLine("文件大小", node.size ?: "-")
+                    InfoLine("文件大小", displaySize, mono = true)
                     InfoLine("修改时间", fullTime, mono = true)
                 }
             },

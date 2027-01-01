@@ -387,6 +387,8 @@ object LanEnvReceiverServer {
     }
     private const val TAG = "LanEnvReceiverServer"
     private const val PERSIST_DEBOUNCE_MS = 300L
+    // 持久化历史载荷总预算（6MB），避免多份 2MB 脚本堆积导致 JSON 加密/反序列化 OOM
+    private const val MAX_PERSISTED_PAYLOAD_BYTES = 6L * 1024 * 1024
     private val persistPool = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "LanEnvPersist").apply { isDaemon = true }
     }
@@ -544,6 +546,29 @@ object LanEnvReceiverServer {
         val snapshot = synchronized(importLock) { _state.value }
         runCatching {
             val file = historyFile() ?: return
+            var remainingPayloadBudget = MAX_PERSISTED_PAYLOAD_BYTES
+            val persistedRecords = snapshot.recentRecords.map { r ->
+                val payloadSize = when (val p = r.payload) {
+                    is LanPendingItem.FileBatch -> p.files.sumOf { it.content.length.toLong() * 2L }
+                    is LanPendingItem.EnvBatch -> p.envs.sumOf { (it.name.length + it.value.length + it.remarks.length).toLong() * 2L }
+                    null -> 0L
+                }
+                val keepPayload = r.payload != null && payloadSize <= remainingPayloadBudget
+                if (keepPayload) remainingPayloadBudget -= payloadSize
+                PersistedLanRecord(
+                    timeText = r.timeText,
+                    senderIp = r.senderIp,
+                    kind = r.kind,
+                    names = r.names,
+                    mode = r.mode,
+                    imported = r.imported,
+                    updated = r.updated,
+                    targetLabel = r.targetLabel,
+                    envPayload = if (keepPayload) r.payload as? LanPendingItem.EnvBatch else null,
+                    filePayload = if (keepPayload) r.payload as? LanPendingItem.FileBatch else null,
+                    timestampMs = r.timestampMs
+                )
+            }
             val persisted = PersistedLanState(
                 version = 2,
                 pendingItems = snapshot.pendingItems.map { item ->
@@ -552,21 +577,7 @@ object LanEnvReceiverServer {
                         filePayload = item as? LanPendingItem.FileBatch
                     )
                 },
-                records = snapshot.recentRecords.map { r ->
-                    PersistedLanRecord(
-                        timeText = r.timeText,
-                        senderIp = r.senderIp,
-                        kind = r.kind,
-                        names = r.names,
-                        mode = r.mode,
-                        imported = r.imported,
-                        updated = r.updated,
-                        targetLabel = r.targetLabel,
-                        envPayload = r.payload as? LanPendingItem.EnvBatch,
-                        filePayload = r.payload as? LanPendingItem.FileBatch,
-                        timestampMs = r.timestampMs
-                    )
-                },
+                records = persistedRecords,
                 accessLogs = snapshot.accessLogs
             )
             val json = gson.toJson(persisted)

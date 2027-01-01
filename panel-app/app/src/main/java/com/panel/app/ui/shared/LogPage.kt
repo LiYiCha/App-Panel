@@ -126,9 +126,7 @@ fun LogPage(
             if (line.text.contains(searchQuery, ignoreCase = true)) idx to line else null
         }
     }
-    val matchCount = remember(searchQuery, lines) {
-        if (searchQuery.isBlank()) 0 else lines.count { it.text.contains(searchQuery, ignoreCase = true) }
-    }
+    val matchCount = if (searchQuery.isBlank()) 0 else filtered.size
 
     fun updateFontSize(newSize: Float) {
         val clamped = newSize.coerceIn(8f, 22f)

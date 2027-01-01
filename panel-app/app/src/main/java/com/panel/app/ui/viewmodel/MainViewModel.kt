@@ -250,7 +250,7 @@ class MainViewModel @Inject constructor(
     private fun readDiskCacheDirect(panelId: String): CachedPanelData? {
         try {
             val file = java.io.File(context.filesDir, "cache/panel_cache_${panelId}.json")
-            if (!file.exists() || file.length() == 0L) return null
+            if (!file.exists() || file.length() == 0L || file.length() > 8L * 1024 * 1024) return null
             val json = file.readText()
             if (json.isBlank()) return null
             return try {
@@ -579,24 +579,22 @@ class MainViewModel @Inject constructor(
                 mapOf("目标面板" to targetPanel.name)
             )
             setActivePanelId(targetPanel.id)
-            val cached = readDiskCacheDirect(targetPanel.id)
+            // 先在主线程清空旧面板数据并切到目标索引，磁盘缓存读取完全放到 IO 线程避免 ANR/掉帧
             _uiState.value = _uiState.value.copy(
                 selectedPanelIndex = index,
-                tasks = cached?.tasks.orEmpty(),
-                subscriptions = cached?.subscriptions.orEmpty(),
-                envs = cached?.envs.orEmpty(),
-                deps = cached?.deps.orEmpty(),
-                scriptTree = cached?.scriptTree.orEmpty(),
-                configFiles = cached?.configFiles.orEmpty(),
-                selectedConfigFile = cached?.selectedConfigFile ?: "config.sh",
-                configContent = cached?.configContent.orEmpty(),
-                activeTaskInstances = cached?.activeTaskInstances.orEmpty()
+                tasks = emptyList(),
+                subscriptions = emptyList(),
+                envs = emptyList(),
+                deps = emptyList(),
+                scriptTree = emptyList(),
+                configFiles = emptyList(),
+                selectedConfigFile = "config.sh",
+                configContent = "",
+                activeTaskInstances = emptyList()
             )
             hasNetworkDataLoaded = false
             viewModelScope.launch(Dispatchers.IO) {
-                if (cached == null) {
-                    loadDiskCache(targetPanel.id)
-                }
+                loadDiskCache(targetPanel.id)
                 if (!hasNetworkDataLoaded) {
                     refreshPanelRemoteData(targetPanel)
                 }
